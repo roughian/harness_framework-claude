@@ -991,6 +991,40 @@ class TestFixedAc:
         assert "tests/ac/test_ui.py" in rc.call_args.args[0]
 
 
+class TestRunningMarker:
+    """도는 동안만 실행 표시를 둔다. run_phases.py가 이것으로 돌고 있는 phase와 죽은 채 남은 worktree를 가른다."""
+
+    @staticmethod
+    def _marker(tmp_project):
+        subprocess.run(["git", "init", "-q"], cwd=tmp_project, check=True)
+        return ex.phase_marker.marker_path(tmp_project, "0-mvp")
+
+    def test_marker_holds_this_process_while_running(self, executor, tmp_project):
+        marker = self._marker(tmp_project)
+        with executor._running_marker():
+            assert marker.read_text().strip() == str(os.getpid())
+        assert not marker.exists()
+
+    def test_marker_is_removed_when_the_run_exits_early(self, executor, tmp_project):
+        # blocked·error는 sys.exit로 끝난다. 표시가 남으면 끝난 phase가 계속 실행 중으로 보인다.
+        marker = self._marker(tmp_project)
+        with pytest.raises(SystemExit), executor._running_marker():
+            sys.exit(2)
+        assert not marker.exists()
+
+    def test_run_holds_the_marker_through_steps_and_review(self, executor, tmp_project):
+        marker = self._marker(tmp_project)
+        held = []
+        note = lambda *args: held.append(marker.exists())
+        with patch.object(executor, "_print_header"), patch.object(executor, "_check_blockers", side_effect=note), \
+             patch.object(executor, "_checkout_branch"), patch.object(executor, "_ensure_created_at"), \
+             patch.object(executor, "_execute_all_steps", side_effect=note), \
+             patch.object(executor, "_review_phase", side_effect=note), \
+             patch.object(executor, "_finalize", side_effect=note):
+            executor.run()
+        assert held == [True, True, True, True] and not marker.exists()
+
+
 class TestExecuteSingleStepWiring:
     def test_limit_that_never_clears_blocks_the_step(self, executor, phase_dir):
         executor._run_git = _git()

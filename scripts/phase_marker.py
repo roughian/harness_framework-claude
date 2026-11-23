@@ -1,0 +1,46 @@
+"""
+phase 실행 표시 — execute.py가 도는 동안 그 작업 폴더의 git 폴더에 pid를 적어 둔다.
+
+run_phases.py는 이 표시로 '돌고 있는 phase'와 '끝내지 못하고 죽은 채 worktree만 남은 phase'를 가른다.
+작업 폴더가 아니라 git 폴더에 두므로 .gitignore와 관계없이 `git add -A`에 잡히지 않는다.
+"""
+
+import re
+import subprocess
+from pathlib import Path
+from typing import Optional
+
+# pid가 다른 프로그램에 다시 쓰였을 수 있다(재부팅 뒤 남은 표시). 그 프로세스가 execute.py일 때만 실행 중으로 본다.
+EXECUTE_COMMAND = re.compile(r"(^|[/\s])execute\.py(\s|$)")
+
+
+def marker_path(worktree: Path, phase: str) -> Optional[Path]:
+    """표시 파일 경로. worktree마다 git 폴더가 달라 서로 겹치지 않는다. git 저장소가 아니면 None."""
+    r = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=worktree, capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    return Path(r.stdout.strip()) / f"harness-run-{phase}.pid"
+
+
+def write(worktree: Path, phase: str, pid: int) -> None:
+    path = marker_path(worktree, phase)
+    if path:
+        path.write_text(f"{pid}\n")
+
+
+def clear(worktree: Path, phase: str) -> None:
+    path = marker_path(worktree, phase)
+    if path:
+        path.unlink(missing_ok=True)
+
+
+def is_running(worktree: Path, phase: str) -> bool:
+    """그 작업 폴더에서 이 phase의 execute.py가 지금 돌고 있는가."""
+    path = marker_path(worktree, phase)
+    if not path or not path.exists():
+        return False
+    pid = path.read_text().strip()
+    if not pid.isdigit():
+        return False
+    r = subprocess.run(["ps", "-p", pid, "-o", "command="], capture_output=True, text=True)
+    return bool(EXECUTE_COMMAND.search(r.stdout))

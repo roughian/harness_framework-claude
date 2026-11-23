@@ -22,9 +22,10 @@ from pathlib import Path
 from typing import Optional
 
 import config as cfg
+import phase_marker
 import review
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT =Path(__file__).resolve().parent.parent
 SELECTION_MAX_AGE_DAYS = 7
 LIMIT_PATTERN = re.compile(
     r"usage limit|limit reached|rate.?limit|\b429\b|(?:hit|reached) your(?: [\w'-]+){0,3} limit|out of (?:[\w-]+ )?usage", re.IGNORECASE
@@ -130,12 +131,23 @@ class StepExecutor:
 
     def run(self):
         self._print_header()
-        self._check_blockers()
-        self._checkout_branch()
-        self._ensure_created_at()
-        self._execute_all_steps()
-        review_result = self._review_phase() if self._review_enabled else None
-        self._finalize(review_result)
+        with self._running_marker():
+            self._check_blockers()
+            self._checkout_branch()
+            self._ensure_created_at()
+            self._execute_all_steps()
+            review_result = self._review_phase() if self._review_enabled else None
+            self._finalize(review_result)
+
+    @contextlib.contextmanager
+    def _running_marker(self):
+        """도는 동안만 실행 표시를 둔다. run_phases.py가 이것으로 돌고 있는 phase와 죽은 채 남은 worktree를 가른다."""
+        root = Path(self._root)
+        phase_marker.write(root, self._phase_dir_name, os.getpid())
+        try:
+            yield
+        finally:
+            phase_marker.clear(root, self._phase_dir_name)
 
     # --- timestamps ---
 

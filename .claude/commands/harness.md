@@ -145,6 +145,10 @@ npm test        # 테스트 통과
 - 기존 테스트를 깨뜨리지 마라
 ```
 
+#### D-4. 커밋
+
+만든 `phases/` 파일을 고정 AC 테스트와 함께 커밋한다. 이유: `run_phases.py`는 커밋된 내용으로 worktree를 만든다. 커밋하지 않은 phase는 띄우지 않고 오류로 끝난다.
+
 ### E. 실행
 
 실행 전에 F절의 "모델 선택"을 확인한다(선택이 없거나 7일이 지났으면 먼저 고른다).
@@ -233,11 +237,12 @@ herdr 화면 배치 (herdr 안일 때):
 5. **동시 실행 상한**: 독립 phase는 `parallel.max_worktrees`(기본 3)개까지만 동시에 돌린다(`run_phases.py`가 지킨다). 리뷰가 따라가야 하기 때문이다. 세션 안 읽기 전용 에이전트는 이 상한에 포함하지 않는다.
 6. **독립 phase를 병렬로 돌리는 법**:
    ```bash
-   # 1) 시작 전에 docs/ARCHITECTURE.md의 "공유 컨벤션"을 확정하고 커밋한다.
+   # 1) 시작 전에 docs/ARCHITECTURE.md의 "공유 컨벤션"을 확정하고, phases/와 함께 커밋한다(worktree에는 커밋된 내용만 들어간다).
    # 2) 시작할 수 있는 phase(pending, depends_on 완료)를 상한까지 ../wt-<phase> worktree로 띄운다.
    #    herdr 안이면 작업 탭 pane에서, 밖이면 백그라운드로 돈다(로그: phases/<phase>/run.log).
    python3 scripts/run_phases.py            # --dry-run: 띄울 것만 출력
    # 3) 끝난 phase를 리뷰 통과 후 main에 merge하고 다시 실행하면, 그 phase를 기다리던 phase가 시작된다.
+   #    "멈춤"으로 나온 phase는 끝내지 못하고 죽은 것이다(exit 1). 그 worktree의 로그를 보고 거기서 execute.py를 다시 실행한다.
    ```
 7. 병렬 작업이 끝나면 결과를 모아 사용자에게 한 번에 보고한다. 진행 중 상태는 리캡 pane이 보여 주므로 따로 중계하지 않는다. 보고는 아래 세 제목 순서로 쓴다. 사람이 먼저 봐야 할 것을 위에 둔다.
    - **내 결정 필요** — 사용자가 답하거나 승인해야 진행되는 것(차단 리뷰, blocked phase, 선택지)
