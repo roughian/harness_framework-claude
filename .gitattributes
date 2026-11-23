@@ -1,0 +1,4 @@
+# 여러 브랜치가 끝에 덧붙이는 기록 파일. 병렬 phase를 main에 merge할 때 양쪽 줄을 모두 남긴다(충돌 표시 없이).
+# 양쪽이 똑같이 붙인 줄은 한 번만 남는다.
+docs/PROGRESS.md merge=union
+docs/LESSONS.md merge=union
