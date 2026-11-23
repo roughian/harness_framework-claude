@@ -15,8 +15,9 @@ if [ -z "$COMMAND" ]; then
 fi
 
 # calls <이름>: 그 명령을 부르는 자리마다, 이름부터 그 명령이 끝나는 곳(; & | 줄바꿈)까지를 한 줄씩 낸다.
+# 이름 앞이 글자·숫자·_ . - 이면 다른 낱말의 끝이다(confirm, x.rm, my-rm). /bin/rm 같은 경로 호출은 같은 명령이므로 / 는 거르지 않는다.
 calls() {
-  printf '%s\n' "$COMMAND" | grep -oE "(^|[^[:alnum:]_./-])$1[[:space:]][^;&|]*"
+  printf '%s\n' "$COMMAND" | grep -oE "(^|[^[:alnum:]_.-])$1[[:space:]][^;&|]*"
 }
 
 # options <호출부>: 옵션 토큰(-x, --long)만 한 줄씩 낸다. 따옴표와, 뒤에 붙은 괄호·백틱 같은 기호는 떼어 낸다.

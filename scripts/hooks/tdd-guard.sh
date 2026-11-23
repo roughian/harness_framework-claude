@@ -77,9 +77,14 @@ case "$NAME" in
     if [ "$TEST_FOUND" = false ]; then
       # find -name은 패턴이라 [id].tsx 같은 이름의 [ ] * ? 를 글자 그대로 맞추게 한다.
       PATTERN=$(printf '%s' "$BASENAME" | sed 's/[][*?\\]/\\&/g')
+      # 확장자까지 맞춘다. `.test.*`로 찾으면 스냅샷(cart.test.ts.snap)이나 백업만 남아 있어도 테스트가 있는 것으로 본다.
+      NAMES=()
+      for EXT in ts tsx js jsx; do
+        NAMES+=(-o -name "${PATTERN}.test.${EXT}" -o -name "${PATTERN}.spec.${EXT}")
+      done
       for TEST_ROOT in tests test __tests__ src/__tests__; do
         [ -d "$PROJECT_ROOT/$TEST_ROOT" ] || continue
-        if find "$PROJECT_ROOT/$TEST_ROOT" -type f \( -name "${PATTERN}.test.*" -o -name "${PATTERN}.spec.*" \) -print -quit 2>/dev/null | grep -q .; then
+        if find "$PROJECT_ROOT/$TEST_ROOT" -type f \( "${NAMES[@]:1}" \) -print -quit 2>/dev/null | grep -q .; then
           TEST_FOUND=true
           break
         fi

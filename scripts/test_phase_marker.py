@@ -51,6 +51,11 @@ class TestMarkerPath:
         _git(repo, "worktree", "add", "-q", str(wt), "-b", "feat-a")
         assert pm.marker_path(wt, "a") != pm.marker_path(repo, "a")
 
+    def test_folder_that_no_longer_exists_has_no_marker(self, tmp_path):
+        # 폴더만 지운 worktree는 `git worktree prune` 전까지 목록에 남는다. 그 경로를 물어도 죽지 않는다.
+        assert pm.marker_path(tmp_path / "gone", "a") is None
+        assert pm.is_running(tmp_path / "gone", "a") is False
+
     def test_folder_that_is_not_a_repo_has_no_marker(self, tmp_path):
         assert pm.marker_path(tmp_path, "a") is None
         pm.write(tmp_path, "a", 123)  # 표시를 둘 곳이 없으면 조용히 넘어간다

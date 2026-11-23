@@ -19,10 +19,12 @@ SLEEPER = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid()));
 PROCESS_WAIT_SEC = 5.0
 
 
-def _sleeper_command(pid_file) -> str:
+def _sleeper_command(pid_file, in_background: bool = False) -> str:
     """자기 pid를 pid_file에 적고 오래 자는 프로세스를 셸의 자식으로 띄우는 명령.
-    뒤에 `; true`를 붙여 셸이 exec로 자신을 바꾸지 못하게 한다(실제 리뷰어도 sh의 자식으로 돈다)."""
-    return f"{shlex.quote(sys.executable)} -c {shlex.quote(SLEEPER)} {shlex.quote(str(pid_file))}; true"
+    뒤에 `; true`를 붙여 셸이 exec로 자신을 바꾸지 못하게 한다(실제 리뷰어도 sh의 자식으로 돈다).
+    in_background면 `&`로 띄워 셸은 바로 끝나고 자식만 출력 파이프를 쥔 채 남는다(`npm start & …` 같은 AC)."""
+    sleeper = f"{shlex.quote(sys.executable)} -c {shlex.quote(SLEEPER)} {shlex.quote(str(pid_file))}"
+    return f"{sleeper} & true" if in_background else f"{sleeper}; true"
 
 
 def _started_pid(pid_file) -> int:
@@ -355,6 +357,32 @@ class TestMerge:
         assert merged["findings"][0]["agreed_by"] == ["claude", "codex"]
         assert merged["blocking"] == 1
 
+    def test_wide_and_narrow_reports_of_one_grade_still_count_as_agreement(self):
+        # 같은 문제를 한 리뷰어는 함수 범위로, 다른 리뷰어는 핵심 줄로 적었다. 글은 따로 두더라도
+        # '리뷰어 2명 이상이 같은 등급으로 지적하면 막는다'는 규칙에서는 빠지면 안 된다.
+        merged = rv.merge({
+            "claude": _result([_finding(file="m.py", start=100, end=160, confirmed=False, title="race in run()")]),
+            "codex": _result([_finding(file="m.py", start=130, end=133, confirmed=False, title="lock missing")]),
+        }, failed={})
+        assert len(merged["findings"]) == 2
+        assert [sorted(f["agreed_by"]) for f in merged["findings"]] == [["claude", "codex"]] * 2
+        assert merged["blocking"] == 2
+
+    def test_agreement_is_not_shared_across_grades_or_passed_along(self):
+        merged = rv.merge({
+            "claude": _result([_finding(file="m.py", start=1, end=400, priority=2, title="file too large"),
+                               _finding(file="n.py", start=1, end=400, confirmed=False, title="wide p1")]),
+            "codex": _result([_finding(file="m.py", start=130, end=133, confirmed=False, title="narrow p1"),
+                              _finding(file="n.py", start=10, end=12, confirmed=False, title="first")]),
+            "third": _result([_finding(file="n.py", start=300, end=302, confirmed=False, title="second")]),
+        }, failed={})
+        agreed = {f["title"]: sorted(f["agreed_by"]) for f in merged["findings"]}
+        # 등급이 다른 넓은 지적은 동의가 아니다(넓은 P2가 좁은 P1을 막는 지적으로 올리지 않는다).
+        assert agreed["narrow p1"] == ["codex"] and agreed["file too large"] == ["claude"]
+        # 넓은 지적을 거쳐 서로 겹치지 않는 좁은 지적끼리 이름이 넘어가지 않는다.
+        assert agreed["wide p1"] == ["claude", "codex", "third"]
+        assert agreed["first"] == ["claude", "codex"] and agreed["second"] == ["claude", "third"]
+
     def test_merged_findings_keep_the_severe_repro_first(self):
         claude = _finding(start=10, end=12, priority=2, title="fd leak", repro="run leak")
         codex = _finding(start=11, end=15, priority=1, title="stderr secrets", repro="run secrets")
@@ -475,6 +503,13 @@ class TestRunShell:
             rv.run_shell(_sleeper_command(pid_file), tmp_path, timeout_sec=2)
         assert _is_gone(_started_pid(pid_file))
 
+    def test_timeout_ends_background_children_left_by_a_finished_shell(self, tmp_path):
+        # 셸(그룹 리더)이 먼저 끝났다고 그룹이 빈 것은 아니다. 백그라운드로 띄운 서버가 포트를 쥔 채 남는다.
+        pid_file = tmp_path / "pid"
+        with pytest.raises(subprocess.TimeoutExpired):
+            rv.run_shell(_sleeper_command(pid_file, in_background=True), tmp_path, timeout_sec=2)
+        assert _is_gone(_started_pid(pid_file))
+
 
 class TestRunLocal:
     def test_timeout_reported_per_reviewer(self):
@@ -502,14 +537,18 @@ class TestRunLocal:
             rv.run_local({"claude": _sleeper_command(pid_file)}, timeout_sec=60)
         assert _is_gone(_started_pid(pid_file))
 
-    @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
-    def test_terminated_review_ends_its_reviewers(self, tmp_path, signum):
+    @pytest.mark.parametrize("signum,in_background", [
+        (signal.SIGTERM, False), (signal.SIGHUP, False),
+        (signal.SIGTERM, True),  # 셸은 이미 끝나고 자식만 남은 리뷰어도 끝내고, 부모도 기다리지 않고 나간다
+    ])
+    def test_terminated_review_ends_its_reviewers(self, tmp_path, signum, in_background):
         # 새 세션의 리뷰어는 부모에게 온 종료 신호(작업 중단, 터미널 닫힘)도 받지 못한다. 부모가 나가면서 끝내야 한다.
         pid_file = tmp_path / "pid"
         script = ("import sys; sys.path.insert(0, sys.argv[1]); import review\n"
                   "review.exit_on_termination()\n"
                   "review.run_local({'claude': sys.argv[2]}, timeout_sec=60)\n")
-        parent = subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).parent), _sleeper_command(pid_file)])
+        parent = subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).parent),
+                                   _sleeper_command(pid_file, in_background)])
         reviewer = _started_pid(pid_file)
         parent.send_signal(signum)
         assert parent.wait(timeout=PROCESS_WAIT_SEC) == 128 + signum

@@ -96,6 +96,10 @@ class TestIsStalled:
         with patch.object(rp.phase_marker, "is_running", return_value=False):
             assert rp.is_stalled(self._worktree(tmp_path), "a") is True
 
+    def test_phase_whose_folder_was_deleted_is_stalled(self, tmp_path):
+        # 폴더만 지운 worktree는 prune 전까지 `git worktree list`에 남는다. 그 경로를 살피다 죽으면 아무 phase도 못 띄운다.
+        assert rp.is_stalled(tmp_path / "gone", "a") is True
+
     @pytest.mark.parametrize("status", ["completed", "blocked", "error"])
     def test_settled_phase_waiting_for_merge_or_a_human_is_not_stalled(self, tmp_path, status):
         with patch.object(rp.phase_marker, "is_running", return_value=False):
@@ -176,6 +180,15 @@ class TestMain:
         assert [c.args[0]["dir"] for c in self.launch.call_args_list] == ["b"]
         out = capsys.readouterr().out
         assert "멈춤: a" in out and str(tmp_path / "wt-a") in out
+
+    def test_deleted_worktree_folder_is_reported_with_how_to_clean_up(self, repo, tmp_path, capsys, monkeypatch):
+        _git(repo, "add", "-A")
+        _commit(repo, "phases")
+        monkeypatch.setattr(rp, "launched_phases", lambda root: {"a": tmp_path / "gone"})
+        assert rp.main() == 1
+        assert [c.args[0]["dir"] for c in self.launch.call_args_list] == ["b"]
+        out = capsys.readouterr().out
+        assert "멈춤: a" in out and "git worktree prune" in out and "run.log" not in out
 
     def test_live_phase_holds_its_slot(self, repo, tmp_path, capsys, monkeypatch):
         _git(repo, "add", "-A")

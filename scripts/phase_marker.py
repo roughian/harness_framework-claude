@@ -15,7 +15,10 @@ EXECUTE_COMMAND = re.compile(r"(^|[/\s])execute\.py(\s|$)")
 
 
 def marker_path(worktree: Path, phase: str) -> Optional[Path]:
-    """표시 파일 경로. worktree마다 git 폴더가 달라 서로 겹치지 않는다. git 저장소가 아니면 None."""
+    """표시 파일 경로. worktree마다 git 폴더가 달라 서로 겹치지 않는다. git 저장소가 아니거나 폴더가 없으면 None
+    (폴더만 지운 worktree는 `git worktree prune` 전까지 목록에 남는다)."""
+    if not Path(worktree).is_dir():
+        return None
     r = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=worktree, capture_output=True, text=True)
     if r.returncode != 0 or not r.stdout.strip():
         return None

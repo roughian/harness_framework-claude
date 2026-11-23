@@ -70,7 +70,7 @@ NIT_PRIORITY = 3
 RISK_LEVELS = ((15, "low"), (35, "medium"), (60, "high"), (100, "critical"))
 # 리뷰어 세션에 주는 환경 변수. Stop 훅(scripts/hooks/stop-verify.sh)이 이 값을 보고 읽기 전용 세션에서는 검증을 돌리지 않는다.
 REVIEWER_ENV = {"HARNESS_ROLE": "reviewer"}
-CLAUDE_READ_ONLY_TOOLS ="Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git status:*),Bash(git show:*)"
+CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git status:*),Bash(git show:*)"
 REQUIRED_KEYS = ("findings", "risk", "verdict", "summary")
 FINDING_KEYS = ("title", "body", "priority", "confidence", "file", "line_start", "line_end", "pre_existing",
                 "repro", "confirmed")
@@ -292,10 +292,10 @@ def parse_raw(cli: str, text: str) -> dict:
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
-    """아직 도는 프로세스를 그룹째 끝낸다. start_new_session으로 띄운 프로세스라 그룹 id가 pid와 같다.
-    이미 끝난 프로세스는 건드리지 않는다(그 pid를 다른 프로세스가 다시 쓰고 있을 수 있다)."""
-    if proc.poll() is not None:
-        return
+    """프로세스를 그룹째 끝낸다. start_new_session으로 띄운 프로세스라 그룹 id가 pid와 같다.
+    셸(그룹 리더)이 먼저 끝났어도 `&`로 띄운 자식이 그룹에 남아 출력 파이프를 쥐고 있을 수 있어, 리더의 종료 여부로
+    건너뛰지 않는다. 그룹에 프로세스가 남아 있는 동안은 그 id가 다시 쓰이지 않는다. 그래서 아직 출력을 기다리는
+    프로세스(communicate가 끝나지 않은 것)에만 부른다."""
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -314,7 +314,7 @@ def run_shell(command: str, cwd, timeout_sec: int, *, env: Optional[dict] = None
               started: Optional[list] = None) -> subprocess.CompletedProcess:
     """셸 명령을 새 프로세스 그룹에서 돌린다. 시간이 넘거나 기다리다 끊기면(Ctrl-C) 그룹째 끝내고 예외를 그대로 올린다.
     subprocess.run의 timeout은 sh만 죽여서, 그 아래에서 돌던 claude·codex·테스트가 남아 계속 돌았다.
-    started를 주면 띄운 프로세스를 거기 넣는다(다른 스레드에서 기다리는 호출자가 끊길 때 직접 끝낼 수 있게)."""
+    started를 주면 출력을 기다리는 동안 띄운 프로세스를 거기 둔다(다른 스레드에서 기다리는 호출자가 끊길 때 직접 끝낼 수 있게)."""
     proc = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, start_new_session=True)
     if started is not None:
@@ -326,6 +326,9 @@ def run_shell(command: str, cwd, timeout_sec: int, *, env: Optional[dict] = None
         for stream in (proc.stdout, proc.stderr):
             stream.close()
         raise
+    finally:
+        if started is not None:
+            started.remove(proc)
     return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
@@ -346,7 +349,7 @@ def run_local(commands: dict, timeout_sec: int) -> dict:
                     errors[name] = f"timeout {timeout_sec}s"
         except BaseException:
             # 리뷰어는 새 프로세스 그룹에서 돌아 터미널의 Ctrl-C를 받지 못한다. 기다리다 끊기면 여기서 끝낸다.
-            for proc in started:
+            for proc in list(started):
                 _kill_group(proc)
             raise
     return errors
@@ -379,6 +382,18 @@ def _absorb_text(match: dict, finding: dict) -> None:
         match[key] = first[key]
 
 
+def _share_agreement(merged: list) -> None:
+    """글을 합치지 않은 넓은 지적과 좁은 지적도, 겹치는 자리를 같은 등급으로 냈으면 서로의 동의로 센다.
+    같은 문제를 한 리뷰어는 함수 범위로, 다른 리뷰어는 핵심 줄로 적으면 따로 남는데, 그때도 '리뷰어 2명 이상이
+    같은 등급으로 지적하면 막는다'는 규칙에서 빠지지 않게 한다. 등급이 다르면 동의가 아니다."""
+    before = [list(f["agreed_by"]) for f in merged]  # 넓은 지적을 거쳐 겹치지 않는 지적끼리 이름이 넘어가지 않게
+    for i, finding in enumerate(merged):
+        for j, other in enumerate(merged):
+            if (i != j and finding["priority"] == other["priority"] and _is_wide(finding) != _is_wide(other)
+                    and _overlaps(finding, other)):
+                finding["agreed_by"] += [name for name in before[j] if name not in finding["agreed_by"]]
+
+
 def _merge_findings(results: dict) -> list:
     merged = []
     for name, result in results.items():
@@ -403,6 +418,7 @@ def _merge_findings(results: dict) -> list:
             # 한쪽이라도 신규 문제로 봤으면 신규로 둔다(차단 판정에서 빠지지 않게).
             match["pre_existing"] = match["pre_existing"] and finding["pre_existing"]
             match["found_by"].append(name)
+    _share_agreement(merged)
     merged.sort(key=lambda f: (f["priority"], f["file"], f["line_start"]))
     nits = [f for f in merged if f["priority"] == NIT_PRIORITY]
     return [f for f in merged if f["priority"] != NIT_PRIORITY] + nits[:MAX_NITS]

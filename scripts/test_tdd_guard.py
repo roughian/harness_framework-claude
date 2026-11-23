@@ -70,6 +70,17 @@ def test_implementation_with_a_test_passes(project, source, test):
     assert _decision(project, source) == "allow"
 
 
+@pytest.mark.parametrize("leftover", [
+    "tests/__snapshots__/cart.test.ts.snap",
+    "tests/cart.test.ts.bak",
+    "tests/cart.spec.md",
+])
+def test_file_that_only_looks_like_a_test_does_not_count(project, leftover):
+    # 테스트는 지워지고 스냅샷·백업만 남았으면 돌릴 테스트가 없는 것이다.
+    _touch(project, leftover)
+    assert _decision(project, "src/lib/cart.ts") == "deny"
+
+
 def test_bracket_file_name_is_not_read_as_a_pattern(project):
     # [id]를 글자 묶음으로 읽으면 i.test.tsx가 [id].tsx의 테스트로 잡힌다.
     _touch(project, "tests/i.test.tsx")

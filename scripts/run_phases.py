@@ -154,6 +154,10 @@ def main() -> int:
     for line in waiting:
         print(f"대기: {line}")
     for name, path in stalled.items():
+        if not path.is_dir():
+            print(f"멈춤: {name} — worktree 폴더({path})가 없다. git worktree prune으로 등록을 지우고, "
+                  f"feat-{name} 브랜치에 남길 작업이 없으면 브랜치도 지운 뒤 다시 실행한다")
+            continue
         print(f"멈춤: {name} — {path}에서 끝내지 못하고 멈췄다. {path}/phases/{name}/run.log를 확인하고 "
               f"그 폴더에서 python3 scripts/execute.py {name}을 다시 실행한다")
     if not ready and not waiting and not stalled:

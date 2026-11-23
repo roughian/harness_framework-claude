@@ -42,6 +42,13 @@ def _decision(command):
     "rm -r build --force",
     "cd build && rm -fr dist",
     "find . -name '*.log' -exec rm -fr {} +",
+    # 명령을 경로나 앞말을 붙여 불러도 같은 명령이다(alias를 피하려고 /bin/rm을 쓰는 경우 등)
+    "/bin/rm -rf build",
+    "\\rm -rf build",
+    "command rm -rf build",
+    "/usr/bin/git push --force fork main",
+    "/usr/bin/git reset --hard HEAD~1",
+    "/usr/bin/git clean -fd",
     # 작업 내용을 버리는 git 명령
     "git reset --hard HEAD~1",
     "git reset HEAD~1 --hard",
