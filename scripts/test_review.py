@@ -1,8 +1,11 @@
 """review.py 테스트 — 프롬프트, 리뷰어 선택, 병렬 실행, 결과 병합, 검증 리뷰, 상태·캐시."""
 
 import json
+import os
+import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -10,6 +13,33 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 import review as rv
+
+SLEEPER = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)"
+PROCESS_WAIT_SEC = 5.0
+
+
+def _sleeper_command(pid_file) -> str:
+    """자기 pid를 pid_file에 적고 오래 자는 프로세스를 셸의 자식으로 띄우는 명령.
+    뒤에 `; true`를 붙여 셸이 exec로 자신을 바꾸지 못하게 한다(실제 리뷰어도 sh의 자식으로 돈다)."""
+    return f"{shlex.quote(sys.executable)} -c {shlex.quote(SLEEPER)} {shlex.quote(str(pid_file))}; true"
+
+
+def _started_pid(pid_file) -> int:
+    deadline = time.monotonic() + PROCESS_WAIT_SEC
+    while time.monotonic() < deadline and not (pid_file.exists() and pid_file.read_text()):
+        time.sleep(0.05)
+    return int(pid_file.read_text())
+
+
+def _is_gone(pid: int) -> bool:
+    deadline = time.monotonic() + PROCESS_WAIT_SEC
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
 
 REAL_REVIEW_LESSONS = rv.review_lessons  # autouse가 막아 두므로 TestReviewLessons가 원본을 쓴다
 REAL_PASSED_FILE, REAL_RESULTS_DIR = rv.PASSED_FILE, rv.RESULTS_DIR  # autouse가 임시 폴더로 바꾸기 전의 실제 위치
@@ -428,16 +458,48 @@ class TestMerge:
 # 실행 모드
 # ---------------------------------------------------------------------------
 
+class TestRunShell:
+    def test_returns_exit_code_and_output(self, tmp_path):
+        r = rv.run_shell("echo out; echo err >&2; exit 4", tmp_path, timeout_sec=10)
+        assert (r.returncode, r.stdout, r.stderr) == (4, "out\n", "err\n")
+
+    def test_runs_in_the_given_folder(self, tmp_path):
+        r = rv.run_shell("pwd", tmp_path, timeout_sec=10)
+        assert Path(r.stdout.strip()).resolve() == tmp_path.resolve()
+
+    def test_timeout_ends_everything_the_command_started(self, tmp_path):
+        # subprocess.run의 timeout은 sh만 죽인다. 그 아래에서 돌던 프로세스가 남아 계속 돈다.
+        pid_file = tmp_path / "pid"
+        with pytest.raises(subprocess.TimeoutExpired):
+            rv.run_shell(_sleeper_command(pid_file), tmp_path, timeout_sec=2)
+        assert _is_gone(_started_pid(pid_file))
+
+
 class TestRunLocal:
     def test_timeout_reported_per_reviewer(self):
-        def fake_run(cmd, **kwargs):
-            if cmd == "slow":
-                raise subprocess.TimeoutExpired(cmd, 1)
-            return MagicMock(returncode=0, stdout="", stderr="")
+        errors = rv.run_local({"claude": "true", "codex": "sleep 30"}, timeout_sec=1)
+        assert errors == {"codex": "timeout 1s"}
 
-        with patch("subprocess.run", side_effect=fake_run):
-            errors = rv.run_local({"claude": "fast", "codex": "slow"}, timeout_sec=1)
-        assert list(errors) == ["codex"]
+    def test_failure_reports_exit_code_and_stderr_tail(self):
+        assert rv.run_local({"claude": "echo boom >&2; exit 3"}, timeout_sec=10) == {"claude": "exit 3: boom"}
+
+    def test_timeout_ends_the_reviewer_not_only_the_shell(self, tmp_path):
+        # 리뷰는 실패로 끝났는데 claude·codex 프로세스가 남으면 사용량은 계속 나간다.
+        pid_file = tmp_path / "pid"
+        assert rv.run_local({"claude": _sleeper_command(pid_file)}, timeout_sec=2) == {"claude": "timeout 2s"}
+        assert _is_gone(_started_pid(pid_file))
+
+    def test_interrupt_ends_the_reviewers_too(self, tmp_path):
+        # 리뷰어는 새 프로세스 그룹에서 돌아 터미널의 Ctrl-C를 받지 못한다. 기다리다 끊기면 직접 끝낸다.
+        pid_file = tmp_path / "pid"
+
+        def interrupted(future, timeout=None):
+            _started_pid(pid_file)
+            raise KeyboardInterrupt
+
+        with patch("concurrent.futures.Future.result", interrupted), pytest.raises(KeyboardInterrupt):
+            rv.run_local({"claude": _sleeper_command(pid_file)}, timeout_sec=60)
+        assert _is_gone(_started_pid(pid_file))
 
     def test_reviewers_run_with_the_reviewer_role(self, tmp_path):
         # Stop 훅(stop-verify.sh)은 이 값을 보고 읽기 전용 리뷰어 세션에서는 린트·빌드·테스트를 돌리지 않는다.

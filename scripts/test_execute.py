@@ -876,7 +876,7 @@ def _git(diff_code=0, checkout_code=0, cat_code=0, head="head1"):
 
 
 def _ac_run(code=0, out="ok"):
-    return patch.object(ex.subprocess, "run", return_value=subprocess.CompletedProcess("ac", code, out, ""))
+    return patch.object(ex.review, "run_shell", return_value=subprocess.CompletedProcess("ac", code, out, ""))
 
 
 def _set_status(phase_dir, **fields):
@@ -902,6 +902,16 @@ class TestFixedAc:
         executor._run_git = _git()
         with _ac_run(1, "FAILED test_ui"):
             assert "FAILED test_ui" in executor._verify_ac(AC_STEP, "start")
+
+    def test_ac_runs_in_the_project_root_with_the_step_timeout(self, executor, tmp_project):
+        with _ac_run() as run:
+            assert executor._run_ac(AC_STEP) is None
+        run.assert_called_once_with("pytest tests/ac", str(tmp_project), executor._config["timeouts_sec"]["step"])
+
+    def test_ac_that_times_out_fails_the_attempt(self, executor):
+        # run_shell이 시간 초과 때 AC가 띄운 프로세스까지 끝낸다. 여기서는 그 결과를 실패로 돌려주는지만 본다.
+        with patch.object(ex.review, "run_shell", side_effect=subprocess.TimeoutExpired("pytest tests/ac", 1)):
+            assert "시간 초과" in executor._run_ac(AC_STEP)
 
     def test_worker_claims_done_but_ac_fails_is_not_completed(self, executor, phase_dir):
         _set_status(phase_dir, status="completed", summary="done")
@@ -1074,6 +1084,6 @@ class TestExecuteSingleStepWiring:
         executor._run_git = _git()
         ac_results = [subprocess.CompletedProcess("ac", 1, "FAILED test_ui", ""), subprocess.CompletedProcess("ac", 0, "ok", "")]
         with patch.object(executor, "_invoke_until_unlimited", return_value=_out(-1, stderr="timeout after 3600s")), \
-             patch.object(ex.subprocess, "run", side_effect=ac_results), patch.object(executor, "_record_progress"):
+             patch.object(ex.review, "run_shell", side_effect=ac_results), patch.object(executor, "_record_progress"):
             assert executor._execute_single_step(AC_STEP) is True
         assert json.loads((phase_dir / "index.json").read_text())["steps"][2]["status"] == "completed"

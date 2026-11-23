@@ -408,8 +408,8 @@ class StepExecutor:
         if not step.get("ac"):
             return None
         try:
-            r = subprocess.run(step["ac"], shell=True, cwd=self._root, capture_output=True, text=True,
-                               timeout=self._config["timeouts_sec"]["step"])
+            # 시간이 넘으면 AC가 띄운 테스트·빌드 프로세스까지 끝낸다(run_shell).
+            r = review.run_shell(step["ac"], self._root, self._config["timeouts_sec"]["step"])
         except subprocess.TimeoutExpired:
             return f"AC 커맨드 시간 초과: {step['ac']}"
         if r.returncode == 0:

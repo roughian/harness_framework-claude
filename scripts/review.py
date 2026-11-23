@@ -20,6 +20,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -290,22 +291,57 @@ def parse_raw(cli: str, text: str) -> dict:
     return _validate(data)
 
 
+def _kill_group(proc: subprocess.Popen) -> None:
+    """아직 도는 프로세스를 그룹째 끝낸다. start_new_session으로 띄운 프로세스라 그룹 id가 pid와 같다.
+    이미 끝난 프로세스는 건드리지 않는다(그 pid를 다른 프로세스가 다시 쓰고 있을 수 있다)."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def run_shell(command: str, cwd, timeout_sec: int, *, env: Optional[dict] = None,
+              started: Optional[list] = None) -> subprocess.CompletedProcess:
+    """셸 명령을 새 프로세스 그룹에서 돌린다. 시간이 넘거나 기다리다 끊기면(Ctrl-C) 그룹째 끝내고 예외를 그대로 올린다.
+    subprocess.run의 timeout은 sh만 죽여서, 그 아래에서 돌던 claude·codex·테스트가 남아 계속 돌았다.
+    started를 주면 띄운 프로세스를 거기 넣는다(다른 스레드에서 기다리는 호출자가 끊길 때 직접 끝낼 수 있게)."""
+    proc = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    if started is not None:
+        started.append(proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_sec)
+    except BaseException:
+        _kill_group(proc)
+        for stream in (proc.stdout, proc.stderr):
+            stream.close()
+        raise
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
 def run_local(commands: dict, timeout_sec: int) -> dict:
     """리뷰어 명령을 병렬 subprocess로 실행한다. 반환: {name: 에러}"""
-    def _run(command):
-        return subprocess.run(command, shell=True, cwd=ROOT, capture_output=True,
-                              text=True, timeout=timeout_sec, env={**os.environ, **REVIEWER_ENV})
-
-    errors = {}
+    env = {**os.environ, **REVIEWER_ENV}
+    errors, started = {}, []
     with ThreadPoolExecutor(max_workers=len(commands)) as pool:
-        futures = {name: pool.submit(_run, command) for name, command in commands.items()}
-        for name, future in futures.items():
-            try:
-                r = future.result()
-                if r.returncode != 0:
-                    errors[name] = f"exit {r.returncode}: {r.stderr.strip()[-300:]}"
-            except subprocess.TimeoutExpired:
-                errors[name] = f"timeout {timeout_sec}s"
+        futures = {name: pool.submit(run_shell, command, ROOT, timeout_sec, env=env, started=started)
+                   for name, command in commands.items()}
+        try:
+            for name, future in futures.items():
+                try:
+                    r = future.result()
+                    if r.returncode != 0:
+                        errors[name] = f"exit {r.returncode}: {r.stderr.strip()[-300:]}"
+                except subprocess.TimeoutExpired:
+                    errors[name] = f"timeout {timeout_sec}s"
+        except BaseException:
+            # 리뷰어는 새 프로세스 그룹에서 돌아 터미널의 Ctrl-C를 받지 못한다. 기다리다 끊기면 여기서 끝낸다.
+            for proc in started:
+                _kill_group(proc)
+            raise
     return errors
 
 
