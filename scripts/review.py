@@ -46,6 +46,9 @@ BLOCKING_MAX_PRIORITY = 1
 # 확인되지 않은 P1도 이만큼의 리뷰어가 같은 등급으로 지적하면 차단한다.
 MIN_AGREEING_REVIEWERS = 2
 MAX_NITS = 5
+# 이 줄 수 이상을 가리킨 지적(함수·파일 전체, 구조 지적)은 넓은 지적이다. 넓은 지적과 좁은 지적은 겹쳐도 합치지 않는다.
+# 합치면 좁은 지적이 넓은 지적에 묻힌다(파일 1–1629줄 P2가 같은 파일의 P1 3건을 삼킨 적이 있다).
+MERGE_MAX_SPAN = 40
 # 검증 리뷰 상한. 넘어도 남은 차단 지적은 사람이 정한다(execute.py·pre-push 공통).
 MAX_VERIFY_ROUNDS = 2
 NIT_PRIORITY = 3
@@ -294,11 +297,35 @@ def _overlaps(a: dict, b: dict) -> bool:
     return a["file"] == b["file"] and a["line_start"] <= b["line_end"] and b["line_start"] <= a["line_end"]
 
 
+def _is_wide(finding: dict) -> bool:
+    return finding["line_end"] - finding["line_start"] >= MERGE_MAX_SPAN
+
+
+def _same_spot(a: dict, b: dict) -> bool:
+    """두 리뷰어가 같은 문제를 따로 적었다고 볼 만한가: 같은 파일의 겹치는 범위이고, 둘 다 좁거나 둘 다 넓다."""
+    return _is_wide(a) == _is_wide(b) and _overlaps(a, b)
+
+
+def _absorb_text(match: dict, finding: dict) -> None:
+    """합쳐지는 지적의 글을 버리지 않는다. 내용이 다르면 둘 다 남기고, 더 심각한 쪽이 제목·위치가 된다
+    (합친 등급과 제목·줄이 어긋나면 수정 세션이 엉뚱한 문제를 고친다)."""
+    is_more_severe = finding["priority"] < match["priority"]
+    first, second = (finding, dict(match)) if is_more_severe else (match, finding)
+    if (first["title"], first["body"]) != (second["title"], second["body"]):
+        match["body"] = f"{first['body']}\n(같은 자리의 다른 지적) {second['title']} — {second['body']}"
+    # 재현 방법도 둘 다 남긴다. 수정 세션은 재현 테스트부터 쓰고, 검증 리뷰어는 이것으로 확인한다.
+    repros = dict.fromkeys(r for r in (first.get("repro"), second.get("repro")) if r)
+    match["repro"] = "\n".join(repros)
+    for key in ("title", "line_start", "line_end"):
+        match[key] = first[key]
+
+
 def _merge_findings(results: dict) -> list:
     merged = []
     for name, result in results.items():
         for finding in result["findings"]:
-            match = next((m for m in merged if _overlaps(m, finding)), None)
+            # 한 리뷰어가 따로 적은 지적은 서로 다른 문제다. 다른 리뷰어가 같은 자리에 낸 지적과만 합친다.
+            match = next((m for m in merged if name not in m["found_by"] and _same_spot(m, finding)), None)
             if match is None:
                 merged.append({**finding, "found_by": [name], "agreed_by": [name]})
                 continue
@@ -306,18 +333,17 @@ def _merge_findings(results: dict) -> list:
             # agreed_by: 합친 등급과 같은 등급으로 지적한 리뷰어
             if finding["priority"] < match["priority"]:
                 match["agreed_by"] = [name]
-            elif finding["priority"] == match["priority"] and name not in match["agreed_by"]:
+            elif finding["priority"] == match["priority"]:
                 match["agreed_by"].append(name)
             # 합친 등급과 같은 등급으로 직접 확인한 리뷰어가 있을 때만 확인된 지적이다.
             # (미확인 P1 + 확인된 P2가 "확인된 P1"로 올라가 차단되지 않게)
             match["confirmed"] = any(
                 f.get("confirmed", True) and f["priority"] == priority for f in (match, finding))
+            _absorb_text(match, finding)
             match["priority"] = priority
             # 한쪽이라도 신규 문제로 봤으면 신규로 둔다(차단 판정에서 빠지지 않게).
             match["pre_existing"] = match["pre_existing"] and finding["pre_existing"]
-            match["repro"] = match.get("repro") or finding.get("repro", "")
-            if name not in match["found_by"]:
-                match["found_by"].append(name)
+            match["found_by"].append(name)
     merged.sort(key=lambda f: (f["priority"], f["file"], f["line_start"]))
     nits = [f for f in merged if f["priority"] == NIT_PRIORITY]
     return [f for f in merged if f["priority"] != NIT_PRIORITY] + nits[:MAX_NITS]

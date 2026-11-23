@@ -260,6 +260,85 @@ class TestMerge:
         }, failed={})
         assert len(merged["findings"]) == 2
 
+    def test_findings_from_the_same_reviewer_are_never_merged(self):
+        # 한 리뷰어가 따로 적은 지적은 서로 다른 문제다. 합치면 뒤의 지적이 수정·검증 프롬프트에서 사라진다.
+        merged = rv.merge({"claude": _result([
+            _finding(start=40, end=60, title="null check missing"),
+            _finding(start=55, end=70, title="rollback missing"),
+        ])}, failed={})
+        assert sorted(f["title"] for f in merged["findings"]) == ["null check missing", "rollback missing"]
+        assert merged["blocking"] == 2
+        assert "rollback missing" in rv.build_fix_prompt(merged, project="P")
+        assert "rollback missing" in rv.build_verify_prompt({**merged, "head": HEAD_SHA})
+
+    def test_second_finding_of_a_reviewer_stays_separate_from_a_merged_one(self):
+        merged = rv.merge({
+            "claude": _result([_finding(start=40, end=60, title="broad")]),
+            "codex": _result([_finding(start=45, end=50, title="first"), _finding(start=55, end=58, title="second")]),
+        }, failed={})
+        assert len(merged["findings"]) == 2
+        assert sorted(f["found_by"] for f in merged["findings"]) == [["claude", "codex"], ["codex"]]
+
+    def test_wide_finding_does_not_absorb_specific_findings(self):
+        # 파일 전체를 가리킨 구조 지적(P2)이 같은 파일의 좁은 P1들을 삼키면 그 P1의 내용이 수정 프롬프트에서 사라진다.
+        merged = rv.merge({
+            "claude": _result([_finding(file="m.py", start=1, end=1629, priority=2, title="file too large")]),
+            "codex": _result([_finding(file="m.py", start=900, end=905, priority=1, title="stderr secrets"),
+                              _finding(file="m.py", start=1200, end=1210, priority=1, title="root identity")]),
+        }, failed={})
+        assert sorted(f["title"] for f in merged["findings"]) == ["file too large", "root identity", "stderr secrets"]
+        assert {f["title"]: f["priority"] for f in merged["findings"]}["file too large"] == 2
+        prompt = rv.build_fix_prompt(merged, project="P")
+        assert "stderr secrets" in prompt and "root identity" in prompt
+
+    def test_wide_nit_does_not_rename_a_narrow_p0(self):
+        # 넓은 P3와 그 안의 P0를 합치면 "P0 함수가 너무 길다"가 되어 수정 세션이 진짜 문제를 보지 못한다.
+        merged = rv.merge({
+            "claude": _result([_finding(start=10, end=200, priority=3, title="function too long")]),
+            "codex": _result([_finding(start=120, end=120, priority=0, title="sql injection")]),
+        }, failed={})
+        assert [(f["priority"], f["title"]) for f in merged["findings"]] == [(0, "sql injection"), (3, "function too long")]
+        prompt = rv.build_fix_prompt(merged, project="P")
+        assert "sql injection" in prompt and "function too long" not in prompt
+
+    def test_merged_different_findings_keep_both_texts(self):
+        claude = _finding(start=10, end=12, priority=2, title="fd leak")
+        codex = {**_finding(start=11, end=15, priority=1, title="stderr secrets"), "body": "stderr body"}
+        merged = rv.merge({"claude": _result([claude]), "codex": _result([codex])}, failed={})
+        assert len(merged["findings"]) == 1
+        f = merged["findings"][0]
+        # 더 심각한 지적이 제목과 위치가 된다(합친 등급과 제목·줄이 어긋나지 않게).
+        assert (f["priority"], f["title"], f["line_start"], f["line_end"]) == (1, "stderr secrets", 11, 15)
+        assert "stderr body" in f["body"] and "fd leak" in f["body"]
+        prompt = rv.build_fix_prompt(merged, project="P")
+        assert "stderr secrets" in prompt and "fd leak" in prompt
+
+    def test_same_wide_finding_from_two_reviewers_is_merged_and_agreed(self):
+        # 넓은 지적끼리는 합쳐야 두 리뷰어의 동의(agreed_by)가 모여 미확인 P1도 차단된다.
+        merged = rv.merge({
+            "claude": _result([_finding(file="m.py", start=100, end=160, confirmed=False, title="race in run()")]),
+            "codex": _result([_finding(file="m.py", start=101, end=158, confirmed=False, title="run() race")]),
+        }, failed={})
+        assert len(merged["findings"]) == 1
+        assert merged["findings"][0]["agreed_by"] == ["claude", "codex"]
+        assert merged["blocking"] == 1
+
+    def test_merged_findings_keep_the_severe_repro_first(self):
+        claude = _finding(start=10, end=12, priority=2, title="fd leak", repro="run leak")
+        codex = _finding(start=11, end=15, priority=1, title="stderr secrets", repro="run secrets")
+        merged = rv.merge({"claude": _result([claude]), "codex": _result([codex])}, failed={})
+        repro = merged["findings"][0]["repro"]
+        assert repro.index("run secrets") < repro.index("run leak")
+        assert "run secrets" in rv.build_fix_prompt(merged, project="P")
+
+    def test_same_text_from_two_reviewers_not_duplicated(self):
+        merged = rv.merge({
+            "claude": _result([_finding(start=10, end=12)]),
+            "codex": _result([_finding(start=11, end=15)]),
+        }, failed={})
+        f = merged["findings"][0]
+        assert f["body"] == "desc" and f["repro"] == "npm test -- a"
+
     def test_risk_is_max_and_level_recomputed(self):
         merged = rv.merge({"claude": _result(score=12), "codex": _result(score=40)}, failed={})
         assert merged["risk"]["score"] == 40
