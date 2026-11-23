@@ -11,68 +11,75 @@ if [ -z "$FILE_PATH" ]; then
   exit 0
 fi
 
-# 테스트 파일 자체를 수정하는 건 허용
+# 프로젝트 루트 기준 경로(REL)로 판정한다. 절대 경로 전체로 보면 프로젝트 밖 폴더 이름(…/contest/…, …/tests/…)에 규칙이 걸린다.
+PROJECT_ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
+PROJECT_ROOT="${PROJECT_ROOT%/}"
 case "$FILE_PATH" in
-  *test*|*spec*|*.test.*|*.spec.*|*__tests__*)
+  "$PROJECT_ROOT"/*) REL="${FILE_PATH#"$PROJECT_ROOT"/}" ;;
+  /*) exit 0 ;;  # 프로젝트 밖 파일은 이 프로젝트의 TDD 규칙 대상이 아니다
+  *) REL="${FILE_PATH#./}" ;;
+esac
+NAME=$(basename "$REL")
+
+# 테스트 파일 자체를 수정하는 건 허용: 이름이 *.test.* / *.spec.* / *.setup.* 이거나 테스트 폴더 안에 있다.
+# 부분 문자열로 맞추지 않는다. latest.ts, Inspector.tsx, contest-app/ 은 테스트가 아니다.
+case "$NAME" in
+  *.test.*|*.spec.*|*.setup.*)
+    exit 0
+    ;;
+esac
+case "/$REL" in
+  */__tests__/*|*/__mocks__/*|*/tests/*|*/test/*|*/e2e/*)
     exit 0
     ;;
 esac
 
 # 설정/타입/스타일 파일은 테스트 불필요 — 허용
-case "$FILE_PATH" in
+case "$REL" in
   *.json|*.css|*.scss|*.md|*.yml|*.yaml|*.env*|*.config.*|*tailwind*|*postcss*|*next.config*|*tsconfig*)
     exit 0
     ;;
 esac
 
 # types/ 폴더는 테스트 불필요 — 허용
-case "$FILE_PATH" in
+case "/$REL" in
   */types/*|*/types.ts|*/types.d.ts)
     exit 0
     ;;
 esac
 
 # Next.js 프레임워크 파일은 허용 (layout, page, loading, error, not-found, global styles)
-case "$FILE_PATH" in
+case "/$REL" in
   */layout.tsx|*/layout.ts|*/page.tsx|*/page.ts|*/loading.tsx|*/error.tsx|*/not-found.tsx|*/globals.css)
     exit 0
     ;;
 esac
 
-# lib/ 또는 소스 파일이면 테스트 파일 존재 여부 확인
-case "$FILE_PATH" in
+# 소스 파일이면 테스트 파일 존재 여부 확인
+case "$NAME" in
   *.ts|*.tsx|*.js|*.jsx)
-    # 파일명 추출
-    DIR=$(dirname "$FILE_PATH")
-    BASENAME=$(basename "$FILE_PATH" | sed -E 's/\.(ts|tsx|js|jsx)$//')
+    DIR=$(dirname "$PROJECT_ROOT/$REL")
+    BASENAME=$(printf '%s' "$NAME" | sed -E 's/\.(ts|tsx|js|jsx)$//')
 
-    # 테스트 파일 후보 경로들
     TEST_FOUND=false
 
-    # 같은 폴더에 .test 파일
-    for EXT in ts tsx js jsx; do
-      if [ -f "${DIR}/${BASENAME}.test.${EXT}" ] || [ -f "${DIR}/${BASENAME}.spec.${EXT}" ]; then
-        TEST_FOUND=true
-        break
-      fi
+    # 같은 폴더, 그 폴더나 상위 폴더의 __tests__
+    for CANDIDATE_DIR in "$DIR" "$DIR/__tests__" "$(dirname "$DIR")/__tests__"; do
+      for EXT in ts tsx js jsx; do
+        if [ -f "${CANDIDATE_DIR}/${BASENAME}.test.${EXT}" ] || [ -f "${CANDIDATE_DIR}/${BASENAME}.spec.${EXT}" ]; then
+          TEST_FOUND=true
+          break 2
+        fi
+      done
     done
 
-    # __tests__ 폴더
+    # 프로젝트의 테스트 폴더 아래 어디든 (tests/unit/…, tests/ac/… 등)
     if [ "$TEST_FOUND" = false ]; then
-      PARENT=$(dirname "$DIR")
-      for EXT in ts tsx js jsx; do
-        if [ -f "${PARENT}/__tests__/${BASENAME}.test.${EXT}" ] || [ -f "${DIR}/__tests__/${BASENAME}.test.${EXT}" ]; then
-          TEST_FOUND=true
-          break
-        fi
-      done
-    fi
-
-    # src/__tests__/ 루트 테스트 폴더
-    if [ "$TEST_FOUND" = false ]; then
-      PROJECT_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo ".")
-      for EXT in ts tsx js jsx; do
-        if [ -f "${PROJECT_ROOT}/src/__tests__/${BASENAME}.test.${EXT}" ]; then
+      # find -name은 패턴이라 [id].tsx 같은 이름의 [ ] * ? 를 글자 그대로 맞추게 한다.
+      PATTERN=$(printf '%s' "$BASENAME" | sed 's/[][*?\\]/\\&/g')
+      for TEST_ROOT in tests test __tests__ src/__tests__; do
+        [ -d "$PROJECT_ROOT/$TEST_ROOT" ] || continue
+        if find "$PROJECT_ROOT/$TEST_ROOT" -type f \( -name "${PATTERN}.test.*" -o -name "${PATTERN}.spec.*" \) -print -quit 2>/dev/null | grep -q .; then
           TEST_FOUND=true
           break
         fi
@@ -80,15 +87,13 @@ case "$FILE_PATH" in
     fi
 
     if [ "$TEST_FOUND" = false ]; then
-      cat << EOF
-{
-  "hookSpecificOutput": {
-    "hookEventName": "PreToolUse",
-    "permissionDecision": "deny",
-    "permissionDecisionReason": "TDD GUARD: '${BASENAME}'에 대한 테스트 파일이 존재하지 않습니다. 구현 코드를 작성하기 전에 테스트를 먼저 작성하세요. (테스트 파일 예: ${BASENAME}.test.ts)"
-  }
-}
-EOF
+      jq -n --arg name "$BASENAME" '{
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: ("TDD GUARD: '" + $name + "'에 대한 테스트 파일이 존재하지 않습니다. 구현 코드를 작성하기 전에 테스트를 먼저 작성하세요. (테스트 파일 예: " + $name + ".test.ts)")
+        }
+      }'
     fi
     ;;
 esac

@@ -20,4 +20,5 @@
 - [2026-11-24] 위치가 겹친다고 항목을 합칠 때는 글(제목·본문·재현)을 버리지 않고, 같은 출처의 항목끼리와 넓은 범위·좁은 범위끼리는 합치지 않는다. 원인: 먼저 온 지적의 글만 남겨 P0 설명이 P3 제목으로 바뀌고, 같은 리뷰어의 P1 하나가 통째로 사라짐 (출처: session) [키: _merge_findings, scripts/review.py]
 - [2026-11-24] '검사가 통과하면 끝난 것'으로 판정하려면 작업 전에 그 검사가 실패했는지 먼저 재서 기록한다. 원인: 처음부터 통과하는 고정 AC 때문에 worker가 로그인 오류로 아무것도 못 하고 죽어도 step이 completed가 됨 (출처: session) [키: _judge_attempt, ac_red_before, scripts/execute.py]
 - [2026-11-24] 명령을 막는 가드는 한 가지 철자가 아니라 옵션의 뜻(재귀+강제, 강제 push)으로 판정하고, 막을 변형과 통과시킬 명령을 테스트 표에 둔다. 원인: `rm -rf`만 맞춰 `rm -fr`·`rm -r -f`·`git push origin main --force`·`git clean -fdx`가 통과함 (출처: session) [키: dangerous-cmd-guard, scripts/hooks]
+- [2026-11-24] 경로로 파일 종류를 가릴 때는 부분 문자열이 아니라 프로젝트 루트 기준의 폴더·파일 이름 단위로 맞춘다. 원인: `*test*|*spec*`가 latest.ts·Inspector.tsx·contest-app/ 아래 전체를 테스트 파일로 보고 검사 없이 통과시킴 (출처: session) [키: tdd-guard, scripts/hooks]
 - [2026-10-28] '실행 중' 판정은 남은 흔적(worktree·브랜치·락 파일)만 세지 말고 완료 상태로 거른다. 원인: merge된 phase의 worktree가 동시 실행 상한을 계속 차지해 대기 phase가 시작되지 않음 (출처: review) [키: scripts/run_phases.py, worktree]
