@@ -124,6 +124,8 @@ def test_after_round_limit_blocks_without_reviewing_and_hands_to_human(capsys):
     err = capsys.readouterr().err
     assert (code, reviews) == (gate.EXIT_BLOCK, [])
     assert "race in cache" in err and gate.SKIP_ENV in err and "latest.json" in err
+    # 건너뛰기는 사람이 정한다. AI 세션이 이 안내를 그대로 따라 하지 않게 누가 실행하는지 적는다.
+    assert "사람이 자기 터미널에서" in err
 
 
 def test_previous_review_for_other_range_is_ignored():

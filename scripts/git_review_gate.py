@@ -78,7 +78,8 @@ def _hand_to_human(previous: dict) -> int:
     print(f"\n[review gate] 검증 리뷰를 {review.MAX_VERIFY_ROUNDS}번 하고도 차단 지적이 남아 리뷰를 멈췄습니다. "
           f"여기서부터는 사람이 정합니다.\n{items}\n"
           f"  고쳤다면: {review.DEFAULT_OUT}을 지우고 다시 push하면 처음부터 리뷰합니다.\n"
-          f"  지적을 받아들이지 않으면: {SKIP_ENV}=1 git push", file=sys.stderr)
+          f"  지적을 받아들이지 않으면: 사람이 자기 터미널에서 {SKIP_ENV}=1 git push "
+          f"(AI 세션의 Bash에서는 dangerous-cmd-guard가 막습니다)", file=sys.stderr)
     return EXIT_BLOCK
 
 
