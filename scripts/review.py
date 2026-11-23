@@ -298,7 +298,9 @@ def _kill_group(proc: subprocess.Popen) -> None:
     프로세스(communicate가 끝나지 않은 것)에만 부른다."""
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
+        # 그룹에 끝낼 프로세스가 없다. macOS는 리더가 좀비로만 남은 그룹에 EPERM을 낸다
+        # (출력 파이프는 setsid로 그룹을 떠난 데몬이 쥐고 있다. 그 데몬은 우리 그룹이 아니라 끝낼 수 없다).
         pass
     proc.wait()
 

@@ -510,6 +510,14 @@ class TestRunShell:
             rv.run_shell(_sleeper_command(pid_file, in_background=True), tmp_path, timeout_sec=2)
         assert _is_gone(_started_pid(pid_file))
 
+    def test_timeout_stays_a_timeout_when_only_a_daemon_holds_the_output(self, tmp_path):
+        # 셸은 끝났고, 그룹을 떠난 데몬(setsid)만 출력 파이프를 쥐고 있다. 그룹에 끝낼 프로세스가 없으면 macOS의
+        # killpg는 EPERM을 낸다. 그 오류가 올라오면 '시간 초과'가 traceback으로 바뀌어 실행기가 죽는다.
+        daemon = "import os, time; os.setsid(); time.sleep(8)"
+        command = f"{shlex.quote(sys.executable)} -c {shlex.quote(daemon)} & true"
+        with pytest.raises(subprocess.TimeoutExpired):
+            rv.run_shell(command, tmp_path, timeout_sec=2)
+
 
 class TestRunLocal:
     def test_timeout_reported_per_reviewer(self):
