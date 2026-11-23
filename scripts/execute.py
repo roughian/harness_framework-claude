@@ -361,6 +361,21 @@ class StepExecutor:
             self._write_json(self._index_file, index)
         return index["ac_base"]
 
+    def _ac_red_before_work(self, step: dict) -> bool:
+        """worker를 부르기 전에 고정 AC가 실패하는지. step마다 처음 한 번만 재서 index.json에 남긴다.
+        처음부터 통과하는 AC는 worker가 아무것도 하지 않아도 통과하므로 그 통과를 완료의 근거(체크포인트)로 쓸 수 없다.
+        재실행 때는 앞 실행이 남긴 코드로 AC가 이미 통과할 수 있어, 다시 재지 않고 처음 값을 쓴다."""
+        if not step.get("ac"):
+            return False
+        current = next(s for s in self._read_json(self._index_file)["steps"] if s["step"] == step["step"])
+        if "ac_red_before" in current:
+            return current["ac_red_before"]
+        is_red = self._run_ac(step) is not None
+        self._set_step(step["step"], ac_red_before=is_red)
+        if not is_red:
+            print(f"  ! Step {step['step']}: 고정 AC가 작업 전부터 통과합니다. AC 통과만으로는 완료로 보지 않습니다")
+        return is_red
+
     def _uncommitted_ac_files(self, step: dict, base: str) -> list:
         return [f for f in step.get("ac_files") or [] if self._run_git("cat-file", "-e", f"{base}:{f}").returncode != 0]
 
@@ -403,8 +418,8 @@ class StepExecutor:
                 s.update(fields)
         self._write_json(self._index_file, index)
 
-    def _judge_attempt(self, step: dict, base: str) -> tuple:
-        """한 시도의 결과를 (status, 에러)로 판정한다."""
+    def _judge_attempt(self, step: dict, base: str, ac_was_red: bool) -> tuple:
+        """한 시도의 결과를 (status, 에러)로 판정한다. ac_was_red: 작업 전에 고정 AC가 실패했는가(_ac_red_before_work)."""
         step_num = step["step"]
         current = next(s for s in self._read_json(self._index_file)["steps"] if s["step"] == step_num)
         status = current.get("status", "pending")
@@ -418,7 +433,10 @@ class StepExecutor:
             return "failed", ac_error
         if status == "completed" or not step.get("ac"):
             return status, err
-        # 체크포인트: worker가 시간 초과 등으로 status를 못 바꿨어도 AC가 통과하면 그 작업은 끝났다.
+        if not ac_was_red:
+            return status, ("worker가 status를 갱신하지 않고 끝났다. 고정 AC는 작업 전부터 통과하고 있어 "
+                            "AC 통과만으로는 이 step을 완료로 볼 수 없다.")
+        # 체크포인트: worker가 시간 초과 등으로 status를 못 바꿨어도, 작업 전에 실패하던 AC가 통과하면 그 작업은 끝났다.
         summary = current.get("summary") or f"{step['name']}: worker가 마무리 전에 끝났지만 고정 AC 통과로 execute.py가 완료 처리"
         self._set_step(step_num, status="completed", summary=summary)
         print(f"  ✓ Step {step_num}: worker는 끝내지 못했지만 AC가 통과해 완료로 처리합니다")
@@ -480,6 +498,7 @@ class StepExecutor:
         if missing:
             self._block_step(step_num, step_name, f"고정 AC 파일이 기준 커밋({base[:7]})에 없음: {', '.join(missing)}. "
                              "커밋하고 index.json의 ac_base를 지운 뒤 다시 실행")
+        ac_was_red = self._ac_red_before_work(step)
 
         for attempt in range(1, self.MAX_RETRIES + 1):
             index = self._read_json(self._index_file)
@@ -497,7 +516,7 @@ class StepExecutor:
             if is_usage_limited(output) and self._step_status(step_num) not in self.SETTLED_STATUSES:
                 self._set_step(step_num, status="blocked",
                                blocked_reason="사용량 한도가 limit_wait 안에 풀리지 않음. 풀린 뒤 pending으로 바꿔 다시 실행")
-            status, err_msg = self._judge_attempt(step, base)
+            status, err_msg = self._judge_attempt(step, base, ac_was_red)
             index = self._read_json(self._index_file)
             ts = self._stamp()
 

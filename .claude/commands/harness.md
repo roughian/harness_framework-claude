@@ -84,6 +84,7 @@ ARCHITECTURE는 CLAUDE.md import로 이미 로드되어 있다. 추가로 읽을
 - `steps[].name`: kebab-case slug.
 - `steps[].status`: 초기값은 모두 `"pending"`.
 - `steps[].ac`, `steps[].ac_files`: 고정 AC(C절 9번). 선택 항목이다. `ac_files`는 phase 실행 전에 커밋되어 있어야 한다(phase 첫 실행 때 기록한 `ac_base` 커밋과 비교한다. 없으면 step을 blocked로 둔다).
+- `steps[].ac_red_before`: 작업 전에 `ac`가 실패했는지. execute.py가 worker를 부르기 전에 `ac`를 한 번 돌려 기록한다. 생성 시 넣지 않는다.
 - `review`: `{risk_score, risk_level, blocking, rounds}`. 리뷰 게이트가 끝나면 execute.py가 기록한다. 생성 시 넣지 않는다.
 
 상태 전이와 자동 기록 필드:
@@ -162,7 +163,7 @@ execute.py가 자동으로 처리하는 것:
 - 모델 — step은 `harness.config.json`의 `worker` 선택(model·effort·timeout)으로 실행한다. 헤더에 모델과 선택 일자를 보여 주고, 오래됐으면 경고한다.
 - 컨텍스트 — 규칙 문서는 CLAUDE.md import로 claude가 직접 로드한다. 프롬프트에는 이전 step summary와 작업 규칙만 넣는다.
 - 자가 교정 — 실패나 타임아웃 시 최대 3회 재시도하며, 이전 에러를 프롬프트에 피드백한다.
-- 고정 AC — step에 `ac`가 있으면 worker가 completed라고 해도 AC를 직접 돌려 실패하면 재시도로 돌린다. 반대로 worker가 시간 초과로 status를 못 바꿨어도 AC가 통과하면 완료로 처리하고 커밋한다(체크포인트).
+- 고정 AC — step에 `ac`가 있으면 worker가 completed라고 해도 AC를 직접 돌려 실패하면 재시도로 돌린다. 반대로 worker가 시간 초과로 status를 못 바꿨어도 AC가 통과하면 완료로 처리하고 커밋한다(체크포인트). 체크포인트는 작업 전에 AC가 실패하던 step에만 쓴다. 처음부터 통과하는 AC는 worker가 아무것도 하지 않아도 통과하기 때문이다.
 - 사용량 한도 — worker가 한도에 걸리면 재시도 횟수를 쓰지 않고 5분부터 두 배씩(최대 30분 간격) 기다린 뒤 같은 시도를 다시 한다. 합계가 `timeouts_sec.limit_wait`(기본 6시간)을 넘으면 step을 blocked로 둔다.
 - 2단계 커밋 — 코드 변경(`feat`)과 메타데이터(`chore`)를 분리 커밋한다.
 - **리뷰 게이트** — 모든 step이 끝나면 `scripts/review.py`로 리뷰한다(병렬 subprocess). 결과는 `phases/{task-name}/review.json`에 남는다.

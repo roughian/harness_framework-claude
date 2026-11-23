@@ -907,22 +907,49 @@ class TestFixedAc:
         _set_status(phase_dir, status="completed", summary="done")
         executor._run_git = _git()
         with _ac_run(1, "FAILED test_ui"):
-            status, err = executor._judge_attempt(AC_STEP, "start")
+            status, err = executor._judge_attempt(AC_STEP, "start", True)
         assert status != "completed" and "FAILED test_ui" in err
 
     def test_timed_out_step_whose_ac_passes_is_completed(self, executor, phase_dir):
-        # worker가 시간 초과로 status를 못 바꿨어도 AC가 통과하면 그 작업은 끝난 것이다(체크포인트).
+        # worker가 시간 초과로 status를 못 바꿨어도, 작업 전에 실패하던 AC가 통과하면 그 작업은 끝난 것이다(체크포인트).
         executor._run_git = _git()
         with _ac_run(0):
-            status, _ = executor._judge_attempt(AC_STEP, "start")
+            status, _ = executor._judge_attempt(AC_STEP, "start", True)
         step = json.loads((phase_dir / "index.json").read_text())["steps"][2]
         assert status == "completed" and step["status"] == "completed" and step["summary"]
+
+    def test_ac_that_passed_before_work_is_not_a_checkpoint(self, executor, phase_dir):
+        # 처음부터 통과하는 AC는 worker가 아무것도 하지 않아도 통과한다. 그 통과로 완료 처리하면 죽은 worker의 step이 완료가 된다.
+        executor._run_git = _git()
+        with _ac_run(0):
+            status, err = executor._judge_attempt(AC_STEP, "start", False)
+        step = json.loads((phase_dir / "index.json").read_text())["steps"][2]
+        assert status == "pending" and step["status"] == "pending" and "작업 전부터 통과" in err
+
+    def test_ac_state_before_work_is_measured_once_and_kept(self, executor, phase_dir):
+        # 재실행 때는 앞 실행이 남긴 코드로 AC가 이미 통과할 수 있다. 처음 잰 값을 index.json에서 복원한다.
+        with _ac_run(1, "FAILED test_ui"):
+            assert executor._ac_red_before_work(AC_STEP) is True
+        assert json.loads((phase_dir / "index.json").read_text())["steps"][2]["ac_red_before"] is True
+        with _ac_run(0) as run:
+            assert executor._ac_red_before_work(AC_STEP) is True
+        run.assert_not_called()
+
+    def test_ac_passing_before_work_is_recorded_as_not_red(self, executor, phase_dir):
+        with _ac_run(0):
+            assert executor._ac_red_before_work(AC_STEP) is False
+        assert json.loads((phase_dir / "index.json").read_text())["steps"][2]["ac_red_before"] is False
+
+    def test_step_without_ac_command_has_no_checkpoint(self, executor):
+        with _ac_run(1) as run:
+            assert executor._ac_red_before_work({"step": 2, "name": "ui"}) is False
+        run.assert_not_called()
 
     def test_worker_error_is_kept_even_if_ac_passes(self, executor, phase_dir):
         _set_status(phase_dir, status="error", error_message="arch rule broken")
         executor._run_git = _git()
         with _ac_run(0) as run:
-            status, err = executor._judge_attempt(AC_STEP, "start")
+            status, err = executor._judge_attempt(AC_STEP, "start", True)
         assert status == "error" and err == "arch rule broken"
         run.assert_not_called()
 
@@ -939,7 +966,7 @@ class TestFixedAc:
         _set_status(phase_dir, status="error", error_message="x")
         executor._run_git = _git(diff_code=1)
         with _ac_run(0):
-            status, _ = executor._judge_attempt(AC_STEP, "start")
+            status, _ = executor._judge_attempt(AC_STEP, "start", True)
         assert status == "error"
         executor._run_git.assert_any_call("checkout", "start", "--", "tests/ac/test_ui.py")
 
@@ -996,3 +1023,23 @@ class TestExecuteSingleStepWiring:
             executor._execute_single_step(AC_STEP)
         assert len(seen) == ex.StepExecutor.MAX_RETRIES and "FAILED test_ui" in seen[1]
         assert json.loads((phase_dir / "index.json").read_text())["steps"][2]["status"] == "error"
+
+    def test_dead_worker_is_not_completed_by_an_ac_that_always_passed(self, executor, phase_dir):
+        # 로그인 오류 등으로 worker가 아무것도 못 하고 죽었다. AC는 작업 전부터 통과하고 있었다.
+        executor._run_git = _git()
+        dead = _out(1, '{"is_error": true, "result": "Invalid API key"}')
+        with patch.object(executor, "_invoke_until_unlimited", return_value=dead) as invoke, \
+             _ac_run(0), patch.object(executor, "_record_progress"), pytest.raises(SystemExit) as exc:
+            executor._execute_single_step(AC_STEP)
+        assert exc.value.code == 1 and invoke.call_count == ex.StepExecutor.MAX_RETRIES
+        step = json.loads((phase_dir / "index.json").read_text())["steps"][2]
+        assert step["status"] == "error" and "작업 전부터 통과" in step["error_message"]
+
+    def test_cut_off_worker_whose_ac_turned_green_is_completed(self, executor, phase_dir):
+        # 작업 전에는 실패하던 AC가 worker 뒤에 통과한다. worker가 status를 못 바꾸고 끊겼어도 일은 끝났다.
+        executor._run_git = _git()
+        ac_results = [subprocess.CompletedProcess("ac", 1, "FAILED test_ui", ""), subprocess.CompletedProcess("ac", 0, "ok", "")]
+        with patch.object(executor, "_invoke_until_unlimited", return_value=_out(-1, stderr="timeout after 3600s")), \
+             patch.object(ex.subprocess, "run", side_effect=ac_results), patch.object(executor, "_record_progress"):
+            assert executor._execute_single_step(AC_STEP) is True
+        assert json.loads((phase_dir / "index.json").read_text())["steps"][2]["status"] == "completed"
