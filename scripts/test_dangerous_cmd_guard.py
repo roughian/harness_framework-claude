@@ -48,6 +48,11 @@ def _decision(command):
     "git clean -fdx",
     "git clean -fd",
     "git clean --force -d",
+    # 옵션 바로 뒤에 괄호·따옴표·백틱이 붙어도 같은 옵션이다
+    "(cd build && git clean -fd)",
+    "(git push -f)",
+    "x=`git push -f`",
+    'sh -c "rm -r -f build"',
     "psql -c 'DROP TABLE users'",
 ])
 def test_dangerous_commands_are_denied(command):

@@ -19,9 +19,9 @@ calls() {
   printf '%s\n' "$COMMAND" | grep -oE "(^|[^[:alnum:]_./-])$1[[:space:]][^;&|]*"
 }
 
-# options <호출부>: 옵션 토큰(-x, --long)만 한 줄씩 낸다. 따옴표는 떼어 낸다.
+# options <호출부>: 옵션 토큰(-x, --long)만 한 줄씩 낸다. 따옴표와, 뒤에 붙은 괄호·백틱 같은 기호는 떼어 낸다.
 options() {
-  printf '%s\n' "$1" | grep -oE '(^|[[:space:]])-[^[:space:]]+' | tr -d "[:blank:]\"'"
+  printf '%s\n' "$1" | grep -oE '(^|[[:space:]])-[^[:space:]]+' | tr -d "[:blank:]\"'" | sed -E 's/[^[:alnum:]]+$//'
 }
 
 # -rf처럼 묶인 짧은 옵션 안의 글자도 본다.
