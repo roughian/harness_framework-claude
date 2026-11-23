@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import review as rv
 
 REAL_REVIEW_LESSONS = rv.review_lessons  # autouse가 막아 두므로 TestReviewLessons가 원본을 쓴다
+REAL_PASSED_FILE, REAL_RESULTS_DIR = rv.PASSED_FILE, rv.RESULTS_DIR  # autouse가 임시 폴더로 바꾸기 전의 실제 위치
 
 
 def _finding(file="src/a.ts", start=10, end=12, priority=1, pre_existing=False, title="bug",
@@ -726,6 +727,42 @@ class TestGit:
         run("add", "latin1.txt")
         monkeypatch.setattr(rv, "ROOT", tmp_path)
         assert "latin1.txt" in rv._git("diff", "--cached")
+
+
+class TestSharedDir:
+    """통과 기록과 커밋별 결과는 worktree들이 함께 쓴다. 작업 폴더의 .review/는 worktree마다 따로다."""
+
+    @staticmethod
+    def _repo(tmp_path):
+        root, worktree = tmp_path / "repo", tmp_path / "wt-a"
+        root.mkdir()
+        for args in (["init", "-q"],
+                     ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"],
+                     ["worktree", "add", "-q", str(worktree), "-b", "feat-a"]):
+            subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+        return root, worktree
+
+    def test_main_folder_and_worktree_share_one_place(self, tmp_path):
+        root, worktree = self._repo(tmp_path)
+        assert rv.shared_dir(worktree) == rv.shared_dir(root) == (root / ".git").resolve() / "harness-review"
+
+    def test_folder_that_is_not_a_repo_uses_its_own_review_dir(self, tmp_path):
+        assert rv.shared_dir(tmp_path) == tmp_path / ".review"
+
+    def test_passed_records_and_results_are_kept_in_the_shared_place(self):
+        shared = rv.shared_dir(rv.ROOT)
+        assert (REAL_PASSED_FILE, REAL_RESULTS_DIR) == (shared / "passed", shared / "results")
+
+    def test_pass_recorded_in_a_worktree_is_seen_from_the_main_folder(self, tmp_path, monkeypatch):
+        # worktree에서 리뷰를 통과한 phase를 메인 폴더에서 push하면 다시 리뷰하지 않는다.
+        root, worktree = self._repo(tmp_path)
+        base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip()
+        monkeypatch.setattr(rv, "ROOT", worktree)
+        monkeypatch.setattr(rv, "PASSED_FILE", rv.shared_dir(worktree) / "passed")
+        rv.record_passed(base, HEAD_SHA)
+        monkeypatch.setattr(rv, "ROOT", root)
+        monkeypatch.setattr(rv, "PASSED_FILE", rv.shared_dir(root) / "passed")
+        assert rv.is_passed(base, HEAD_SHA)
 
 
 class TestPassedSurvivesRebase:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PR 리뷰 마무리 — push 때 이미 끝난 리뷰 결과(.review/results/<커밋>.json)를 PR에 붙인다.
+PR 리뷰 마무리 — push 때 이미 끝난 리뷰 결과(review.RESULTS_DIR/<커밋>.json, worktree 공용)를 PR에 붙인다.
 
 리뷰를 다시 돌리지 않는다. codex는 이 Mac의 OAuth 로그인으로 pre-push에서 이미 돌았기 때문이다.
 결과가 없을 때만(리뷰 없이 올라간 커밋) 지금 리뷰한다.

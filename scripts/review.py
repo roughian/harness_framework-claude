@@ -5,7 +5,8 @@
     첫 리뷰: 변경이 작고 민감 경로가 아니면 리뷰어 1명, 아니면 전원(교차)
     검증 리뷰(previous 지정): 이전 차단 지적 + 그 뒤의 수정 diff만 본다. 지적한 리뷰어만 다시 돈다.
 
-실행 중 상태는 .review/status.json에, 통과한 커밋은 .review/passed에 남긴다(리캡·pre-push 캐시용).
+실행 중 상태는 .review/status.json에 남긴다(리캡용). 통과한 범위와 커밋별 결과는 worktree들이 함께 쓰도록
+<공통 git 폴더>/harness-review/에 남긴다(pre-push·PR 단계용, shared_dir).
 
 Usage:
     python3 scripts/review.py [--base main] [--out PATH] [--reviewers claude,codex] [--head SHA]
@@ -35,9 +36,22 @@ SCHEMA_FILE = ROOT / "scripts" / "review_schema.json"
 REVIEW_DIR = ROOT / ".review"
 DEFAULT_OUT = REVIEW_DIR / "latest.json"
 STATUS_FILE = REVIEW_DIR / "status.json"
-PASSED_FILE = REVIEW_DIR / "passed"
+
+
+def shared_dir(root: Path) -> Path:
+    """worktree들이 함께 쓰는 기록(통과한 범위, 커밋별 결과)을 두는 곳: <공통 git 폴더>/harness-review.
+    작업 폴더의 .review/는 worktree마다 따로라, worktree에서 통과한 phase를 메인 폴더에서 push하거나
+    pr_review.py를 돌리면 기록을 찾지 못해 전체를 다시 리뷰했다. git 저장소가 아니면 작업 폴더의 .review/를 쓴다."""
+    r = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=root, capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        return root / ".review"
+    return (root / r.stdout.strip()).resolve() / "harness-review"
+
+
+SHARED_DIR = shared_dir(ROOT)
+PASSED_FILE = SHARED_DIR / "passed"
 # 커밋별 리뷰 결과. PR 단계(pr_review.py)가 다시 리뷰하지 않고 이 결과를 쓴다.
-RESULTS_DIR = REVIEW_DIR / "results"
+RESULTS_DIR = SHARED_DIR / "results"
 LESSONS_FILE = ROOT / "docs" / "LESSONS.md"
 LESSON_KEYS = re.compile(r"\[키:\s*([^\]]+)\]\s*$")
 MAX_INTENT_COMMITS = 20
