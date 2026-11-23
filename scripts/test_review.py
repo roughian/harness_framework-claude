@@ -438,6 +438,12 @@ class TestRunLocal:
             errors = rv.run_local({"claude": "fast", "codex": "slow"}, timeout_sec=1)
         assert list(errors) == ["codex"]
 
+    def test_reviewers_run_with_the_reviewer_role(self, tmp_path):
+        # Stop 훅(stop-verify.sh)은 이 값을 보고 읽기 전용 리뷰어 세션에서는 린트·빌드·테스트를 돌리지 않는다.
+        seen = tmp_path / "role"
+        assert rv.run_local({"claude": f'printf %s "$HARNESS_ROLE" > {seen}'}, timeout_sec=10) == {}
+        assert seen.read_text() == "reviewer"
+
 
 # ---------------------------------------------------------------------------
 # run_review (end-to-end, 실행부 mock)

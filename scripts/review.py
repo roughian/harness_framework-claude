@@ -53,7 +53,9 @@ MERGE_MAX_SPAN = 40
 MAX_VERIFY_ROUNDS = 2
 NIT_PRIORITY = 3
 RISK_LEVELS = ((15, "low"), (35, "medium"), (60, "high"), (100, "critical"))
-CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git status:*),Bash(git show:*)"
+# 리뷰어 세션에 주는 환경 변수. Stop 훅(scripts/hooks/stop-verify.sh)이 이 값을 보고 읽기 전용 세션에서는 검증을 돌리지 않는다.
+REVIEWER_ENV = {"HARNESS_ROLE": "reviewer"}
+CLAUDE_READ_ONLY_TOOLS ="Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git status:*),Bash(git show:*)"
 REQUIRED_KEYS = ("findings", "risk", "verdict", "summary")
 FINDING_KEYS = ("title", "body", "priority", "confidence", "file", "line_start", "line_end", "pre_existing",
                 "repro", "confirmed")
@@ -278,7 +280,7 @@ def run_local(commands: dict, timeout_sec: int) -> dict:
     """리뷰어 명령을 병렬 subprocess로 실행한다. 반환: {name: 에러}"""
     def _run(command):
         return subprocess.run(command, shell=True, cwd=ROOT, capture_output=True,
-                              text=True, timeout=timeout_sec)
+                              text=True, timeout=timeout_sec, env={**os.environ, **REVIEWER_ENV})
 
     errors = {}
     with ThreadPoolExecutor(max_workers=len(commands)) as pool:
