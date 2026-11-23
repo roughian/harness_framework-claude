@@ -728,4 +728,5 @@ def main():
 
 
 if __name__ == "__main__":
+    review.exit_on_termination()
     main()

@@ -253,4 +253,5 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    review.exit_on_termination()
     sys.exit(main())

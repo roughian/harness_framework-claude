@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -500,6 +501,19 @@ class TestRunLocal:
         with patch("concurrent.futures.Future.result", interrupted), pytest.raises(KeyboardInterrupt):
             rv.run_local({"claude": _sleeper_command(pid_file)}, timeout_sec=60)
         assert _is_gone(_started_pid(pid_file))
+
+    @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+    def test_terminated_review_ends_its_reviewers(self, tmp_path, signum):
+        # 새 세션의 리뷰어는 부모에게 온 종료 신호(작업 중단, 터미널 닫힘)도 받지 못한다. 부모가 나가면서 끝내야 한다.
+        pid_file = tmp_path / "pid"
+        script = ("import sys; sys.path.insert(0, sys.argv[1]); import review\n"
+                  "review.exit_on_termination()\n"
+                  "review.run_local({'claude': sys.argv[2]}, timeout_sec=60)\n")
+        parent = subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).parent), _sleeper_command(pid_file)])
+        reviewer = _started_pid(pid_file)
+        parent.send_signal(signum)
+        assert parent.wait(timeout=PROCESS_WAIT_SEC) == 128 + signum
+        assert _is_gone(reviewer)
 
     def test_reviewers_run_with_the_reviewer_role(self, tmp_path):
         # Stop 훅(stop-verify.sh)은 이 값을 보고 읽기 전용 리뷰어 세션에서는 린트·빌드·테스트를 돌리지 않는다.

@@ -303,6 +303,13 @@ def _kill_group(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
+def exit_on_termination() -> None:
+    """종료 신호(TERM·HUP)를 SystemExit으로 바꾼다. 새 세션에서 도는 프로세스는 부모에게 온 신호를 받지 못하므로,
+    기다리던 run_shell·run_local이 예외를 받아 띄운 프로세스 그룹을 끝내고 나가게 한다. 스크립트 진입점에서 부른다."""
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda received, frame: sys.exit(128 + received))
+
+
 def run_shell(command: str, cwd, timeout_sec: int, *, env: Optional[dict] = None,
               started: Optional[list] = None) -> subprocess.CompletedProcess:
     """셸 명령을 새 프로세스 그룹에서 돌린다. 시간이 넘거나 기다리다 끊기면(Ctrl-C) 그룹째 끝내고 예외를 그대로 올린다.
@@ -660,4 +667,5 @@ def main():
 
 
 if __name__ == "__main__":
+    exit_on_termination()
     main()
