@@ -3,6 +3,11 @@ node_modules/
 out/
 next-env.d.ts
 tsconfig.tsbuildinfo
+coverage/
+
+# 비밀값 — execute.py가 `git add -A`로 커밋하고 --push로 올린다. 예시 파일만 저장소에 둔다.
+.env*
+!.env.example
 
 # phase execution outputs
 phases/**/phase*-output.json

@@ -8,7 +8,7 @@
 -->
 
 - [2026-10-10] Claude Code 훅은 stdin JSON(`.tool_input.*`)을 읽고, 차단은 `permissionDecision: "deny"` 또는 exit 2로 한다. 원인: 존재하지 않는 `$CLAUDE_TOOL_INPUT`과 exit 1(비차단)로 위험 명령 가드가 무력했음 (출처: session) [키: scripts/hooks, .claude/settings]
-- [2026-10-10] `git add -A`로 커밋하는 코드를 넣기 전에 생성물(`__pycache__/`, 캐시, 작업 파일)이 .gitignore에 있는지 확인한다. 원인: 리뷰 수정 커밋에 __pycache__가 섞일 뻔함 (출처: review) [키: git add, .gitignore]
+- [2026-10-10] `git add -A`로 커밋하는 코드가 있으면 생성물(`__pycache__/`, 캐시, 작업 파일)과 비밀값(`.env*`)을 .gitignore에 넣고 `scripts/test_gitignore.py` 표에 추가한다. 원인: 리뷰 수정 커밋에 __pycache__가 섞일 뻔했고, `.env*`가 빠져 자동 커밋·push에 비밀값이 실릴 수 있었음 (출처: review, session) [키: git add, .gitignore]
 - [2026-10-19] 실행을 재개하거나 비교 기준이 되는 상태(리뷰 base, 고정 AC 기준 커밋 등)는 메모리나 실행 시점 HEAD가 아니라 phase 첫 실행 때 index.json에 setdefault로 저장해 재실행 때 복원한다. 원인: 재실행 시 리뷰 base가 main으로 바뀜, AC 기준을 실행마다 HEAD로 잡아 커밋된 AC 수정이 검출되지 않음, 병렬 worktree가 base를 고정하지 않아 먼저 merge된 phase가 역 diff로 보임 (출처: review ×3) [키: scripts/execute.py, scripts/run_phases.py, index.json]
 - [2026-10-12] `gh api --paginate` 결과는 `--jq`로 한 줄씩 뽑아 쓴다. 원인: 페이지마다 배열이 따로 출력되어, 코멘트가 30개를 넘으면 `json.loads`가 실패함 (출처: session) [키: gh api, scripts/pr_review.py]
 - [2026-10-13] push·phase를 막는 게이트를 넣을 때는 같은 명령을 쓰는 자동화 경로(execute.py push 등)에 건너뛰기 경로를 함께 둔다. 원인: 새 리뷰 게이트가 자동화 커밋을 막아 phase 실행이 실패할 뻔함 (출처: review) [키: .githooks/, scripts/git_review_gate.py]
