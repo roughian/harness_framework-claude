@@ -20,7 +20,7 @@ herdr 화면 배치 (herdr 안일 때):
 - **implementer·reviewer는 정의 파일에 모델과 effort가 고정돼 있다**(`.claude/agents/`: implementer `sonnet`·`high`, reviewer `opus`·`high`). Agent 호출의 `model` 인자는 정의 파일보다 먼저 적용되니, 다른 등급이 필요할 때만 준다.
 - **내장 에이전트는 Agent 호출에 `model`을 적는다**(아래 4번의 배정표). `Explore`·`general-purpose`는 생략하면 이 세션의 모델을 따라가고, 모델이 같으면 effort도 물려받는다. 다른 모델을 주면 그 모델의 기본 effort로 돈다. 판단을 맡기는 `Plan`만 생략해 물려받게 한다. fork는 모델과 effort를 바꿀 수 없으니 가벼운 일은 fork 대신 모델을 정한 에이전트에 맡긴다.
 - **환경 변수로 고정하지 않는다.** `max`는 설정 파일에 저장되지 않는다(`effortLevel`은 `xhigh`까지). 세션마다 `/effort max`나 `claude --effort max`로 고른다. `CLAUDE_CODE_EFFORT_LEVEL=max`를 셸에 걸면 implementer·reviewer까지 `max`로 돈다(아래 effort 규칙의 마지막 줄).
-- **턴이 느린 것이 문제면 effort를 내리지 않고 fast mode를 본다**(`/fast`, Fable 5.2·Opus 5.5). 같은 모델이라 품질은 같고 출력이 최대 2.5배 빨라진다. 토큰 값이 2배이고 구독 한도가 아니라 사용량 크레딧으로 청구되므로 켤지는 사용자가 정한다. 켜고 끌 때마다 대화 전체를 캐시 없이 다시 읽으니 세션을 열 때 정한다.
+- **턴이 느린 것이 문제면 effort를 내리지 않고 fast mode를 본다**(`/fast`, Fable 5.2·Opus 5.5). 같은 모델이라 품질은 같고 출력이 최대 2.5배 빨라진다. 토큰 값이 2배이고 구독 한도가 아니라 사용량 크레딧으로 청구되므로 켤지는 사용자가 정한다. 켜고 끌 때마다 대화 전체를 캐시 없이 다시 읽으니 세션을 열 때 정한다. 기본으로 켜 두라고 권하지 않는다. 이유: 켠 세션의 토큰은 캐시 읽기까지 전부 구독 밖에서 나가는데, 과거 세 프로젝트에서 오케스트레이터가 답을 만든 시간은 프로젝트당 1.5~7.6시간이었고 같은 기간 phase는 13~138시간 돌았다(2026-11-24 측정). 줄일 수 있는 것은 앞의 시간의 60%까지다. 기다리는 시간은 phase를 함께 돌리는 쪽(아래 병렬 규칙)에서 먼저 줄인다.
 
 모델·effort 선택:
 
@@ -52,7 +52,7 @@ effort 규칙:
 
 1. **step이 제한 시간에 걸리는가** — `steps[].usage.duration_sec`가 `timeouts_sec.step`에 가깝거나, summary가 "worker가 마무리 전에 끝났지만 고정 AC 통과로…"인 step이 있으면 세션이 일을 마치고도 제한 시간까지 가고 있는 것이다. 그 step의 effort를 한 단계 내리거나 step을 나눈다.
 2. **리뷰 수정 라운드가 잦은가** — index의 `review.rounds`. 한 번 붙을 때마다 수정 세션과 검증 리뷰가 더해진다. 같은 종류의 지적이 되풀이되면 그 규칙이 worker에게 전달되고 있는지 본다(LESSONS 줄의 키가 step 파일의 경로·낱말과 맞아야 한다). 테스트로 막을 수 있는 것은 고정 AC로 옮긴다.
-3. **리뷰 한 번이 오래 걸리는가** — `review.json`의 `duration_sec`(리뷰어들이 함께 돈 시간)와 `usage.claude.duration_sec`. claude 쪽이 전체보다 훨씬 짧으면 느린 쪽은 codex다. 느린 쪽의 effort를 한 단계 내린다.
+3. **리뷰 한 번이 오래 걸리는가** — `review.json`의 `duration_sec`(리뷰어들이 함께 돈 시간)와 `usage.claude.duration_sec`. claude 쪽이 전체보다 훨씬 짧으면 느린 쪽은 codex다. 느린 쪽의 effort를 내려 줄어드는 시간은 다른 리뷰어의 시간까지다(둘이 함께 돈다). 리뷰는 `--watch`가 사람 없이 merge하기 전의 마지막 관문이니 시간만 보고 내리지 않는다. 같은 diff 몇 개를 두 단계로 돌려 찾은 지적을 비교하고, 놓치는 것이 없을 때 내린다(지금 값과 잰 숫자: `harness.config.json`의 `selection.effort_rationale`).
 4. **phase 사이가 비거나, 독립 phase를 차례로 돌리고 있지 않은가** — `run_phases.py --watch`로 돌리면 한 묶음이 끝난 뒤 사람을 기다리지 않는다. `--dry-run`의 묶음이 한 줄로만 이어지면 `depends_on`을 다시 본다(아래 3번, 6번).
 5. **사용량 한도에서 기다리는가** — phase `index.json`의 `limit_wait_sec`(PROGRESS의 "사용량 한도 대기"). 쌓이고 있으면 함께 돌리는 수를 줄이거나 effort를 내린다. 더 많이 함께 돌려도 한도에 먼저 닿을 뿐이다.
 6. **세션 안 에이전트가 이 세션의 설정으로 돌고 있지 않은가** — 오케스트레이터가 최상위 모델·최고 effort라 매 턴이 긴 것은 정해진 값이니 그대로 둔다. Agent 호출에 `model`이 빠져 그 설정을 물려받은 에이전트가 없는지 `/tasks`로 본다(위 "오케스트레이터의 모델과 effort").
@@ -92,7 +92,7 @@ effort 규칙:
    # 3) 끝까지 돌린다. Bash의 run_in_background로 실행하면 끝났을 때 이 세션이 다시 불린다. 그동안 다른 일을 한다.
    python3 scripts/run_phases.py --watch
    ```
-   - `--watch`는 시작할 수 있는 phase(pending, `depends_on` 완료)를 상한까지 `../wt-<phase>` worktree로 띄우고, 끝난 phase 중 리뷰 게이트를 통과한 것을 이 폴더의 브랜치에 merge한 뒤, 그것을 기다리던 phase를 띄운다. 합치는 것은 리뷰어가 본 바로 그 커밋이고(`.git/harness-review/passed`), 위험도가 `parallel.auto_merge_max_risk`(기본 `high`) 이하인 phase다. `critical`은 항상 사람이 본다. 더 조심하려면 `medium`이나 `low`로 둔다. 돌고 있는 것도 띄울 것도 없으면 "merge됨 / 내 결정 필요 / 기다림"을 출력하고 끝난다(exit 1이면 정할 일이 남았다). 이유: 한 묶음이 끝날 때마다 누가 merge하고 다시 실행해 주기를 기다리면 그 사이가 통째로 빈 시간이 된다.
+   - `--watch`는 시작할 수 있는 phase(pending, `depends_on` 완료)를 상한까지 `../wt-<phase>` worktree로 띄우고, 끝난 phase 중 리뷰 게이트를 통과한 것을 이 폴더의 브랜치에 merge한 뒤, 그것을 기다리던 phase를 띄운다. 합치는 것은 리뷰어가 본 바로 그 커밋이고(`.git/harness-review/passed`), 위험도가 `parallel.auto_merge_max_risk`(기본 `high`) 이하인 phase다. `critical`은 항상 사람이 본다. 더 조심하려면 `medium`이나 `low`로 둔다. 기본이 `high`인 이유: 과거 phase 65개 중 33개가 high였다(critical 2개). `medium`으로 두면 절반 넘는 phase가 사람을 기다리게 되어 이 실행 방식을 쓰는 뜻이 없어진다. merge는 로컬 브랜치까지이고 push 전 리뷰 게이트는 그대로 돈다. 돌고 있는 것도 띄울 것도 없으면 "merge됨 / 내 결정 필요 / 기다림"을 출력하고 끝난다(exit 1이면 정할 일이 남았다). 이유: 한 묶음이 끝날 때마다 누가 merge하고 다시 실행해 주기를 기다리면 그 사이가 통째로 빈 시간이 된다.
    - 사람에게 남기는 것: 리뷰에서 막힌 phase, step 오류, merge 충돌, 위험도가 상한을 넘는 phase, 리뷰 기록 없이 끝난 phase, 끝내지 못하고 죽은 phase. 그 phase를 기다리던 phase는 시작하지 않고, 나머지는 계속 돈다. 해결한 뒤 `--watch`를 다시 실행하면 이어 간다(돌고 있는 phase와 끝난 phase를 worktree에서 읽는다).
    - 도는 동안 이 폴더에서 브랜치를 바꾸지 않고, `phases/index.json`을 커밋하지 않은 채 고쳐 두지 않는다(merge가 그 파일을 바꾼다). 다음 phase 계획을 쓰면 커밋까지 한다. 충돌은 합치기 전에 메모리에서 확인하므로, 충돌하는 phase나 사람이 하던 merge 때문에 이 폴더의 작업이 지워지는 일은 없다.
    - 위험도 high 이상으로 merge된 phase는 결과 끝에 따로 나온다. push 전에 그 phase의 `review.json`을 사용자에게 보여 준다.
