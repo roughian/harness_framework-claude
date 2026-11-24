@@ -488,7 +488,16 @@ def report(merged: list, attention: dict, waiting: list) -> int:
     return 1 if attention or waiting else 0
 
 
+def _write_lines_as_they_happen(stream) -> None:
+    """진행 줄을 찍는 대로 내보낸다. 출력이 파일·파이프로 가면(백그라운드 실행) 기본값은 블록 단위로 모아 쓰는 것이라,
+    --watch가 끝날 때까지 "시작:" 줄조차 보이지 않는다."""
+    reconfigure = getattr(stream, "reconfigure", None)
+    if reconfigure:
+        reconfigure(line_buffering=True)
+
+
 def main() -> int:
+    _write_lines_as_they_happen(sys.stdout)
     parser = argparse.ArgumentParser(description="독립 phase 병렬 실행")
     parser.add_argument("--dry-run", action="store_true", help="계획(묶음)과 지금 띄울 phase만 출력")
     parser.add_argument("--watch", action="store_true",

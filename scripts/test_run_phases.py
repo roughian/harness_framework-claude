@@ -299,6 +299,19 @@ class TestMain:
         assert [c.args[0]["dir"] for c in self.launch.call_args_list] == ["a", "b"]
         assert "시작: a" in capsys.readouterr().out
 
+    def test_progress_lines_reach_a_file_as_they_happen(self, repo, tmp_path, monkeypatch):
+        # 백그라운드로 돌리면 출력이 파일로 간다. 파이썬 기본값은 블록 단위로 모아 쓰는 것이라,
+        # 실제로 돌려 보니 --watch가 끝날 때까지 "시작:" 줄조차 파일에 나오지 않았다.
+        _git(repo, "add", "-A")
+        _commit(repo, "phases")
+        log = tmp_path / "progress.log"
+        seen_at_launch = []
+        self.launch.side_effect = lambda phase, root: seen_at_launch.append(log.read_text())
+        with log.open("w") as stream:
+            monkeypatch.setattr(sys, "stdout", stream)
+            assert rp.main() == 0
+        assert "시작: a" in seen_at_launch[1]
+
     def test_stalled_phase_is_reported_and_frees_its_slot(self, repo, tmp_path, capsys, monkeypatch):
         _git(repo, "add", "-A")
         _commit(repo, "phases")
