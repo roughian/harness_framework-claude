@@ -88,3 +88,13 @@ def test_dangerous_commands_are_denied(command):
 ])
 def test_normal_commands_pass(command):
     assert _decision(command) == "allow"
+
+
+def test_guard_blocks_when_jq_is_missing(tmp_path):
+    # jq가 없으면 명령을 읽지 못한다. 빈 값으로 통과시키면 가드가 꺼진 채 아무도 모른다.
+    bare = tmp_path / "bare-bin"
+    bare.mkdir()
+    (bare / "cat").symlink_to("/bin/cat")
+    r = subprocess.run([str(HOOK)], input=json.dumps({"tool_input": {"command": "ls"}}),
+                       capture_output=True, text=True, env={"PATH": str(bare)})
+    assert r.returncode == 2 and "jq" in r.stderr

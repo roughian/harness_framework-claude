@@ -33,3 +33,22 @@ def test_every_hook_runs_a_tested_executable_script():
 
 def test_stop_hook_runs_stop_verify():
     assert ("Stop", '"$CLAUDE_PROJECT_DIR"/scripts/hooks/stop-verify.sh') in _hook_commands()
+
+
+def _handlers(event):
+    hooks = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))["hooks"]
+    return [(entry.get("matcher", ""), hook) for entry in hooks.get(event, []) for hook in entry["hooks"]]
+
+
+def test_guards_block_when_they_cannot_run():
+    # 훅이 죽거나 시간을 넘기면 기본은 '통과'다. 막으려고 둔 가드는 그때도 막아야 한다.
+    guards = _handlers("PreToolUse")
+    assert guards
+    for matcher, hook in guards:
+        assert hook.get("onFailure") == "block", f"PreToolUse[{matcher}]에 onFailure: block이 없다"
+
+
+def test_implementer_subagent_is_verified_when_it_stops():
+    # settings.json의 Stop 훅은 메인 세션이 멈출 때만 돈다. 서브에이전트가 끝날 때는 SubagentStop이 돈다.
+    stops = [(matcher, hook["command"]) for matcher, hook in _handlers("SubagentStop")]
+    assert ("implementer", '"$CLAUDE_PROJECT_DIR"/scripts/hooks/stop-verify.sh') in stops

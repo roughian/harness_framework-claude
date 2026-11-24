@@ -1,6 +1,6 @@
 #!/bin/bash
-# Stop Verify — Stop 훅
-# 세션이 끝나기 전에 린트·빌드·테스트를 돌린다. 실패하면 exit 2 + stderr로 Claude에게 돌려줘 세션이 계속 고치게 한다.
+# Stop Verify — Stop 훅, SubagentStop[implementer] 훅
+# 세션(또는 implementer 서브에이전트)이 끝나기 전에 린트·빌드·테스트를 돌린다. 실패하면 exit 2 + stderr로 Claude에게 돌려줘 세션이 계속 고치게 한다.
 # (exit 1은 막지도 전달하지도 않는다. stderr를 stdout으로 돌리면 Claude가 받을 내용이 없다.)
 #
 # 조용히 끝나는 경우(exit 0):
@@ -20,6 +20,22 @@ if [ "$(printf '%s' "$INPUT" | jq -r '.stop_hook_active // false' 2>/dev/null)" 
 fi
 
 ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null)}"
+
+# 세션이 같은 저장소의 다른 worktree에서 일했으면(훅 입력의 cwd) 그 worktree를 검증한다.
+# CLAUDE_PROJECT_DIR는 세션을 시작한 폴더에 머문다. 그대로 쓰면 isolation: worktree 서브에이전트(SubagentStop)의 변경은
+# 보지도 못하고 메인 체크아웃만 다시 검증한다.
+common_dir() { git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null; }
+SESSION_CWD=$(printf '%s' "$INPUT" | jq -r '.cwd // empty' 2>/dev/null)
+if [ -n "$SESSION_CWD" ] && [ -d "$SESSION_CWD" ] && [ -n "$ROOT" ]; then
+  CWD_ROOT=$(git -C "$SESSION_CWD" rev-parse --show-toplevel 2>/dev/null)
+  MAIN_ROOT=$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null)
+  # 같은 저장소인지는 답을 받았을 때만 믿는다. git이 답하지 못하면 양쪽이 둘 다 빈 값이라 '같다'가 된다.
+  MAIN_COMMON=$(common_dir "${MAIN_ROOT:-$ROOT}")
+  if [ -n "$CWD_ROOT" ] && [ -n "$MAIN_ROOT" ] && [ "$CWD_ROOT" != "$MAIN_ROOT" ] \
+     && [ -n "$MAIN_COMMON" ] && [ "$(common_dir "$CWD_ROOT")" = "$MAIN_COMMON" ]; then
+    ROOT="$CWD_ROOT"
+  fi
+fi
 cd "$ROOT" 2>/dev/null || exit 0
 [ -f package.json ] || exit 0
 

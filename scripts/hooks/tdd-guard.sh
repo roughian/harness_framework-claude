@@ -2,8 +2,13 @@
 # TDD Guard Hook — PreToolUse[Edit|Write]
 # 구현 코드를 작성하려 할 때, 해당 모듈의 테스트 파일이 먼저 존재하는지 체크.
 # 테스트 없이 구현 코드를 작성하려 하면 차단.
+# 판정할 수 없을 때(jq 없음)는 통과가 아니라 차단으로 끝낸다(exit 2 + stderr).
 
 INPUT=$(cat)
+if ! command -v jq >/dev/null 2>&1; then
+  echo "TDD GUARD: jq가 없어 편집할 파일을 확인할 수 없습니다. jq를 설치한 뒤 다시 시도하세요(macOS: brew install jq)." >&2
+  exit 2
+fi
 FILE_PATH=$(echo "$INPUT" | jq -r '.tool_input.file_path // empty')
 
 # 파일 경로가 없으면 통과
@@ -16,9 +21,37 @@ PROJECT_ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null 
 PROJECT_ROOT="${PROJECT_ROOT%/}"
 case "$FILE_PATH" in
   "$PROJECT_ROOT"/*) REL="${FILE_PATH#"$PROJECT_ROOT"/}" ;;
-  /*) exit 0 ;;  # 프로젝트 밖 파일은 이 프로젝트의 TDD 규칙 대상이 아니다
+  /*) REL="" ;;
   *) REL="${FILE_PATH#./}" ;;
 esac
+
+# 파일이 같은 저장소의 다른 worktree에 있으면 그 worktree가 기준 폴더다.
+# CLAUDE_PROJECT_DIR는 세션을 시작한 폴더에 머문다. worktree에서 도는 서브에이전트(isolation: worktree)의 파일을
+# 메인 체크아웃 기준으로 보면, 그 worktree에 먼저 쓴 테스트를 찾지 못한다.
+common_dir() { git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null; }
+case "$FILE_PATH" in
+  /*)
+    # 아직 없는 폴더의 새 파일이면 가장 가까운, 있는 폴더에서 찾는다.
+    NEAREST=$(dirname "$FILE_PATH")
+    while [ ! -d "$NEAREST" ] && [ "$NEAREST" != "/" ]; do
+      NEAREST=$(dirname "$NEAREST")
+    done
+    FILE_ROOT=$(git -C "$NEAREST" rev-parse --show-toplevel 2>/dev/null)
+    MAIN_ROOT=$(git -C "$PROJECT_ROOT" rev-parse --show-toplevel 2>/dev/null)
+    # 같은 저장소인지는 답을 받았을 때만 믿는다. git이 답하지 못하면 양쪽이 둘 다 빈 값이라 '같다'가 된다.
+    MAIN_COMMON=$(common_dir "${MAIN_ROOT:-$PROJECT_ROOT}")
+    if [ -n "$FILE_ROOT" ] && [ -n "$MAIN_ROOT" ] && [ "$FILE_ROOT" != "$MAIN_ROOT" ] \
+       && [ -n "$MAIN_COMMON" ] && [ "$(common_dir "$FILE_ROOT")" = "$MAIN_COMMON" ]; then
+      PROJECT_ROOT="$FILE_ROOT"
+      REL="$(git -C "$NEAREST" rev-parse --show-prefix 2>/dev/null)${FILE_PATH#"$NEAREST"/}"
+    fi
+    ;;
+esac
+
+# 프로젝트(와 그 worktree) 밖 파일은 이 프로젝트의 TDD 규칙 대상이 아니다
+if [ -z "$REL" ]; then
+  exit 0
+fi
 NAME=$(basename "$REL")
 
 # 테스트 파일 자체를 수정하는 건 허용: 이름이 *.test.* / *.spec.* / *.setup.* 이거나 테스트 폴더 안에 있다.

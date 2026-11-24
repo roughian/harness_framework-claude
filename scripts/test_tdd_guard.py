@@ -111,3 +111,99 @@ def test_file_outside_the_project_is_not_this_projects_business(project, tmp_pat
 
 def test_file_name_with_quotes_still_yields_valid_json(project):
     assert _decision(project, 'src/lib/we"ird.ts') == "deny"
+
+
+# ---------------------------------------------------------------------------
+# worktree: 파일이 속한 체크아웃이 기준이다
+# ---------------------------------------------------------------------------
+
+def _git(cwd, *args):
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+@pytest.fixture
+def worktrees(tmp_path):
+    """메인 체크아웃과, 그 안(.claude/worktrees/w1 — Claude Code가 만드는 자리)과 옆(../wt-a — run_phases.py가 만드는 자리)의 worktree."""
+    main = tmp_path / "main"
+    main.mkdir()
+    _git(main, "init", "-q")
+    (main / "README.md").write_text("x\n")
+    _git(main, "add", "README.md")
+    _git(main, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init")
+    nested, sibling = main / ".claude" / "worktrees" / "w1", tmp_path / "wt-a"
+    _git(main, "worktree", "add", "-q", str(nested), "-b", "w1")
+    _git(main, "worktree", "add", "-q", str(sibling), "-b", "feat-a")
+    return {"main": main, "nested": nested, "sibling": sibling}
+
+
+@pytest.mark.parametrize("where", ["nested", "sibling"])
+def test_worktree_file_is_matched_with_tests_in_its_own_worktree(worktrees, where):
+    # CLAUDE_PROJECT_DIR는 세션을 시작한 메인 체크아웃에 머문다. worktree에서 도는 서브에이전트의 테스트는 그 worktree에 있다.
+    main, worktree = worktrees["main"], worktrees[where]
+    assert _decision(main, str(worktree / "src/lib/cart.ts")) == "deny"
+    _touch(worktree, "tests/unit/cart.test.ts")
+    assert _decision(main, str(worktree / "src/lib/cart.ts")) == "allow"
+
+
+def test_test_in_the_main_checkout_does_not_cover_a_worktree_file(worktrees):
+    main, nested = worktrees["main"], worktrees["nested"]
+    _touch(main, "tests/cart.test.ts")
+    assert _decision(main, str(nested / "src/lib/cart.ts")) == "deny"
+    assert _decision(main, str(main / "src/lib/cart.ts")) == "allow"
+
+
+@pytest.mark.parametrize("path", ["tests/cart.test.ts", "package.json", "src/types/user.ts"])
+def test_test_and_config_files_inside_a_worktree_pass(worktrees, path):
+    assert _decision(worktrees["main"], str(worktrees["nested"] / path)) == "allow"
+
+
+def test_new_folder_inside_a_worktree_is_still_that_worktree(worktrees):
+    # 아직 없는 폴더의 새 파일도 가장 가까운 있는 폴더로 체크아웃을 찾는다.
+    main, nested = worktrees["main"], worktrees["nested"]
+    assert _decision(main, str(nested / "src/new/deep/cart.ts")) == "deny"
+    _touch(nested, "tests/cart.test.ts")
+    assert _decision(main, str(nested / "src/new/deep/cart.ts")) == "allow"
+
+
+def test_another_repository_is_not_this_projects_business(worktrees, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q")
+    assert _decision(worktrees["main"], str(other / "src/lib/pay.ts")) == "allow"
+
+
+def test_guard_blocks_when_jq_is_missing(project, tmp_path):
+    # jq가 없으면 편집할 경로를 읽지 못한다. 빈 값으로 통과시키지 않고 막고, 무엇이 없는지 알린다.
+    bare = tmp_path / "bare-bin"
+    bare.mkdir()
+    (bare / "cat").symlink_to("/bin/cat")
+    r = subprocess.run([str(HOOK)], input=json.dumps({"tool_input": {"file_path": str(project / "src/lib/pay.ts")}}),
+                       capture_output=True, text=True, cwd=project,
+                       env={"PATH": str(bare), "CLAUDE_PROJECT_DIR": str(project)})
+    assert r.returncode == 2 and "jq" in r.stderr
+
+
+OLD_GIT = """#!/bin/sh
+# --path-format을 모르는 옛 git 대역: 그 옵션이 오면 실패하고, 나머지는 진짜 git에 넘긴다.
+for arg in "$@"; do
+  [ "$arg" = "--path-format=absolute" ] && exit 129
+done
+exec /usr/bin/git "$@"
+"""
+
+
+def test_unanswered_repository_check_does_not_match_another_repository(worktrees, tmp_path):
+    # 같은 저장소인지 물었는데 git이 답하지 못하면(옛 git) 양쪽 답이 둘 다 빈 값이다. 빈 값끼리 같다고 보면
+    # 아무 저장소나 이 프로젝트의 worktree가 되어, 남의 저장소 편집을 이 프로젝트의 규칙으로 막는다.
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q")
+    shim = tmp_path / "old-git-bin"
+    shim.mkdir()
+    (shim / "git").write_text(OLD_GIT)
+    (shim / "git").chmod(0o755)
+    main = worktrees["main"]
+    r = subprocess.run([str(HOOK)], input=json.dumps({"tool_input": {"file_path": str(other / "src/lib/pay.ts")}}),
+                       capture_output=True, text=True, cwd=main,
+                       env={"PATH": f"{shim}:/usr/bin:/bin", "CLAUDE_PROJECT_DIR": str(main)})
+    assert r.returncode == 0 and not r.stdout.strip(), r.stdout + r.stderr
