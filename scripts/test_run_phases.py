@@ -310,7 +310,8 @@ class TestMain:
         with log.open("w") as stream:
             monkeypatch.setattr(sys, "stdout", stream)
             assert rp.main() == 0
-        assert "시작: a" in seen_at_launch[1]
+        # "시작: a"는 a를 띄우기 직전에 찍는다. 그러니 a를 띄우는 시점에 이미 파일에 있어야 한다.
+        assert "시작: a" in seen_at_launch[0]
 
     def test_stalled_phase_is_reported_and_frees_its_slot(self, repo, tmp_path, capsys, monkeypatch):
         _git(repo, "add", "-A")
