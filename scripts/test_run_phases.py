@@ -56,12 +56,69 @@ class TestReadyPhases:
         ready, _ = rp.ready_phases(index, running={"a", "b", "c"}, limit=3)
         assert [p["dir"] for p in ready] == ["d"]
 
-    def test_stalled_phase_is_neither_restarted_nor_counted(self):
-        # 죽은 채 worktree만 남은 phase가 자리를 차지하면 다음 phase가 영영 시작되지 않는다.
+    def test_idle_phase_is_neither_restarted_nor_counted(self):
+        # 돌지 않는 채 worktree만 남은 phase(죽었거나, 끝나서 merge·사람의 결정을 기다리는 것)가 자리를 차지하면
+        # 다음 phase가 시작되지 않는다. 자리는 실제로 돌고 있는 phase만 쓴다.
         index = _index(_phase("a"), _phase("b"), _phase("c"), _phase("d"))
-        ready, waiting = rp.ready_phases(index, running={"a"}, limit=2, stalled={"b"})
+        ready, waiting = rp.ready_phases(index, running={"a"}, limit=2, idle={"b"})
         assert [p["dir"] for p in ready] == ["c"]
         assert waiting == ["d: 동시 실행 상한 2개 도달"]
+
+
+class TestPhaseState:
+    @staticmethod
+    def _worktree(tmp_path, status):
+        wt = tmp_path / "wt-a"
+        (wt / "phases").mkdir(parents=True)
+        (wt / "phases" / "index.json").write_text(json.dumps(_index(_phase("a", status))))
+        return wt
+
+    def test_marked_phase_is_running_whatever_its_index_says(self, tmp_path):
+        with patch.object(rp.phase_marker, "is_running", return_value=True):
+            assert rp.phase_state(self._worktree(tmp_path, "pending"), "a") == "running"
+
+    @pytest.mark.parametrize("status", ["completed", "blocked", "error"])
+    def test_settled_phase_reports_how_it_ended(self, tmp_path, status):
+        with patch.object(rp.phase_marker, "is_running", return_value=False):
+            assert rp.phase_state(self._worktree(tmp_path, status), "a") == status
+
+    def test_dead_phase_that_never_settled_is_stalled(self, tmp_path):
+        with patch.object(rp.phase_marker, "is_running", return_value=False):
+            assert rp.phase_state(self._worktree(tmp_path, "pending"), "a") == "stalled"
+
+
+class TestPlanWaves:
+    """계획이 얼마나 넓게 도는지 실행 전에 보여 준다. 한 줄로만 이어진 계획은 병렬로 돌 수 없다."""
+
+    def test_independent_phases_form_one_wave(self):
+        waves, stuck = rp.plan_waves(_index(_phase("a"), _phase("b"), _phase("c")))
+        assert waves == [["a", "b", "c"]] and stuck == []
+
+    def test_dependents_come_one_wave_after_what_they_wait_for(self):
+        index = _index(_phase("a"), _phase("b"), _phase("c", depends_on=["a"]),
+                       _phase("d", depends_on=["b", "c"]))
+        assert rp.plan_waves(index)[0] == [["a", "b"], ["c"], ["d"]]
+
+    def test_finished_dependencies_do_not_delay_a_phase(self):
+        index = _index(_phase("a", "completed"), _phase("c", depends_on=["a"]))
+        assert rp.plan_waves(index)[0] == [["c"]]
+
+    def test_phase_behind_a_stuck_or_unknown_phase_cannot_start(self):
+        index = _index(_phase("a", "blocked"), _phase("b", depends_on=["a"]), _phase("c", depends_on=["nope"]),
+                       _phase("d"))
+        waves, stuck = rp.plan_waves(index)
+        assert waves == [["d"]] and stuck == ["b", "c"]
+
+    def test_phases_that_wait_for_each_other_cannot_start(self):
+        index = _index(_phase("a", depends_on=["b"]), _phase("b", depends_on=["a"]), _phase("c"))
+        waves, stuck = rp.plan_waves(index)
+        assert waves == [["c"]] and stuck == ["a", "b"]
+
+    def test_phase_that_ended_stuck_in_its_worktree_is_not_shown_as_startable(self):
+        # 막힌 phase의 상태는 그 worktree에만 있다. 이 폴더의 index만 보면 아직 pending이라 곧 시작할 것처럼 보인다.
+        index = _index(_phase("a"), _phase("b", depends_on=["a"]), _phase("c"))
+        waves, stuck = rp.plan_waves(index, blocked=frozenset({"a"}))
+        assert waves == [["c"]] and stuck == ["a", "b"]
 
 
 class TestLaunchedPhases:
@@ -147,6 +204,78 @@ class TestUncommittedPhaseFiles:
         assert rp.uncommitted_phase_files(repo, "b") == []
 
 
+class TestCopyIgnoredIncludes:
+    """새 worktree는 커밋된 파일만 갖는다. .worktreeinclude에 적힌, git이 무시하는 로컬 파일(.env 등)을 함께 가져간다."""
+
+    @pytest.fixture
+    def root(self, tmp_path):
+        root = tmp_path / "local"
+        root.mkdir()
+        _git(root, "init", "-q")
+        (root / ".gitignore").write_text(".env*\n!.env.example\nnode_modules/\n")
+        (root / ".env.example").write_text("KEY=\n")
+        _git(root, "add", "-A")
+        _commit(root, "init")
+        (root / ".env.local").write_text("KEY=1\n")
+        (root / "apps").mkdir()
+        (root / "apps" / ".env").write_text("KEY=2\n")
+        (root / "node_modules").mkdir()
+        (root / "node_modules" / "x.js").write_text("x\n")
+        (root / "notes.txt").write_text("untracked, not ignored\n")
+        return root
+
+    @staticmethod
+    def _worktree(root, tmp_path):
+        wt = tmp_path / "wt-a"
+        _git(root, "worktree", "add", "-q", str(wt), "-b", "feat-a")
+        return wt
+
+    def test_ignored_files_matching_the_include_file_are_copied(self, root, tmp_path):
+        (root / ".worktreeinclude").write_text("# 로컬 환경 파일\n.env*\n")
+        wt = self._worktree(root, tmp_path)
+        assert sorted(rp.copy_ignored_includes(root, wt)) == [".env.local", "apps/.env"]
+        assert (wt / ".env.local").read_text() == "KEY=1\n" and (wt / "apps" / ".env").read_text() == "KEY=2\n"
+        assert not (wt / "node_modules").exists()
+
+    def test_files_git_does_not_ignore_are_not_copied(self, root, tmp_path):
+        # 무시되지 않는 파일은 커밋으로 넘어가야 한다. 복사하면 커밋 안 한 작업이 worktree에 섞인다.
+        (root / ".worktreeinclude").write_text("notes.txt\n.env*\n")
+        wt = self._worktree(root, tmp_path)
+        assert "notes.txt" not in rp.copy_ignored_includes(root, wt)
+        assert not (wt / "notes.txt").exists()
+
+    def test_folder_that_matches_a_pattern_is_not_copied_wholesale(self, root, tmp_path, capsys):
+        # `.env*`는 `.env/`(가상환경 폴더) 이름에도 맞는다. 폴더째 복사하면 worktree마다 파일 수천 개를 옮긴다.
+        (root / ".env" / "bin").mkdir(parents=True)
+        (root / ".env" / "bin" / "python").write_text("x\n")
+        (root / ".env" / "pyvenv.cfg").write_text("x\n")
+        (root / "proj" / ".env" / "lib").mkdir(parents=True)   # 미추적 폴더 proj/ 안에는 이름이 맞는 폴더뿐이다
+        (root / "proj" / ".env" / "lib" / "x").write_text("x\n")
+        (root / ".worktreeinclude").write_text(".env*\n")
+        wt = self._worktree(root, tmp_path)
+        assert sorted(rp.copy_ignored_includes(root, wt)) == [".env.local", "apps/.env"]
+        assert not (wt / ".env").exists() and not (wt / "proj").exists()
+        # 조용히 빼지 않는다. 필요한 파일이었다면 사람이 파일 패턴으로 고쳐 적을 수 있어야 한다.
+        # 이름이 맞는 폴더만 알린다. 그 폴더를 담고 있을 뿐인 상위 폴더(proj/)까지 고치라고 하지 않는다.
+        assert "(.env/, proj/.env/)" in capsys.readouterr().out
+
+    def test_no_include_file_copies_nothing(self, root, tmp_path):
+        wt = self._worktree(root, tmp_path)
+        assert rp.copy_ignored_includes(root, wt) == []
+        assert not (wt / ".env.local").exists()
+
+    def test_launch_copies_before_the_phase_starts(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("HERDR_PANE_ID", raising=False)
+        order = []
+        run = MagicMock(return_value=subprocess.CompletedProcess([], 0, "sha1\n", ""))
+        with patch.object(rp.subprocess, "run", run), \
+             patch.object(rp, "copy_ignored_includes", side_effect=lambda root, wt: order.append("copy") or []), \
+             patch.object(rp.subprocess, "Popen", side_effect=lambda *a, **k: order.append("start") or MagicMock()), \
+             patch.object(rp.phase_marker, "write"):
+            rp.launch(_phase("a"), tmp_path / "repo")
+        assert order == ["copy", "start"]
+
+
 class TestMain:
     @pytest.fixture(autouse=True)
     def _wired(self, repo, monkeypatch):
@@ -174,12 +303,13 @@ class TestMain:
         _git(repo, "add", "-A")
         _commit(repo, "phases")
         monkeypatch.setattr(rp.cfg, "load_config", lambda: {"parallel": {"max_worktrees": 1}})
+        (tmp_path / "wt-a").mkdir()
         monkeypatch.setattr(rp, "launched_phases", lambda root: {"a": tmp_path / "wt-a"})
-        monkeypatch.setattr(rp, "is_stalled", lambda worktree, name: True)
+        monkeypatch.setattr(rp, "phase_state", lambda worktree, name: "stalled")
         assert rp.main() == 1
         assert [c.args[0]["dir"] for c in self.launch.call_args_list] == ["b"]
         out = capsys.readouterr().out
-        assert "멈춤: a" in out and str(tmp_path / "wt-a") in out
+        assert "멈춤: a" in out and str(tmp_path / "wt-a") in out and "run.log" in out
 
     def test_deleted_worktree_folder_is_reported_with_how_to_clean_up(self, repo, tmp_path, capsys, monkeypatch):
         _git(repo, "add", "-A")
@@ -195,10 +325,23 @@ class TestMain:
         _commit(repo, "phases")
         monkeypatch.setattr(rp.cfg, "load_config", lambda: {"parallel": {"max_worktrees": 1}})
         monkeypatch.setattr(rp, "launched_phases", lambda root: {"a": tmp_path / "wt-a"})
-        monkeypatch.setattr(rp, "is_stalled", lambda worktree, name: False)
+        monkeypatch.setattr(rp, "phase_state", lambda worktree, name: "running")
         assert rp.main() == 0
         self.launch.assert_not_called()
         assert "대기: b: 동시 실행 상한 1개 도달" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("state, label", [("blocked", "확인 필요: a"), ("error", "확인 필요: a"),
+                                              ("completed", "merge 대기: a")])
+    def test_settled_phase_frees_its_slot_and_is_pointed_out(self, repo, tmp_path, capsys, monkeypatch, state, label):
+        # 끝나서 merge나 사람의 결정을 기다리는 phase는 돌고 있지 않다. 자리를 쥐고 있으면 다음 phase가 이유 없이 기다린다.
+        _git(repo, "add", "-A")
+        _commit(repo, "phases")
+        monkeypatch.setattr(rp.cfg, "load_config", lambda: {"parallel": {"max_worktrees": 1}})
+        monkeypatch.setattr(rp, "launched_phases", lambda root: {"a": tmp_path / "wt-a"})
+        monkeypatch.setattr(rp, "phase_state", lambda worktree, name: state)
+        assert rp.main() == 0
+        assert [c.args[0]["dir"] for c in self.launch.call_args_list] == ["b"]
+        assert label in capsys.readouterr().out
 
     def test_one_failed_launch_does_not_stop_the_others(self, repo, capsys):
         _git(repo, "add", "-A")
@@ -213,6 +356,44 @@ class TestMain:
         _commit(repo, "phases")
         monkeypatch.setattr(sys, "argv", ["run_phases.py", "--dry-run"])
         assert rp.main() == 0
+        self.launch.assert_not_called()
+
+    def test_dry_run_shows_how_wide_the_plan_runs(self, repo, capsys, monkeypatch):
+        (repo / "phases" / "index.json").write_text(json.dumps(
+            _index(_phase("a"), _phase("b"), _phase("c", depends_on=["a"]))))
+        _git(repo, "add", "-A")
+        _commit(repo, "phases")
+        monkeypatch.setattr(sys, "argv", ["run_phases.py", "--dry-run"])
+        assert rp.main() == 0
+        out = capsys.readouterr().out
+        assert "1묶음: a, b" in out and "2묶음: c" in out
+
+    def test_plan_that_runs_in_a_single_line_is_pointed_out(self, repo, capsys, monkeypatch):
+        (repo / "phases" / "index.json").write_text(json.dumps(
+            _index(_phase("a"), _phase("b", depends_on=["a"]), _phase("c", depends_on=["b"]))))
+        _git(repo, "add", "-A")
+        _commit(repo, "phases")
+        monkeypatch.setattr(sys, "argv", ["run_phases.py", "--dry-run"])
+        rp.main()
+        assert "한 줄로 이어져" in capsys.readouterr().out
+
+    def test_watch_flag_keeps_going_until_the_plan_is_done(self, repo, monkeypatch):
+        _git(repo, "add", "-A")
+        _commit(repo, "phases")
+        watch = MagicMock(return_value=0)
+        monkeypatch.setattr(rp, "watch", watch)
+        monkeypatch.setattr(sys, "argv", ["run_phases.py", "--watch", "--poll-sec", "5"])
+        assert rp.main() == 0
+        watch.assert_called_once_with(repo, 3, 5.0, "high")
+        self.launch.assert_not_called()
+
+    def test_one_shot_run_points_out_phases_stuck_in_this_folder(self, repo, capsys):
+        (repo / "phases" / "index.json").write_text(json.dumps(_index(_phase("a", "blocked"), _phase("b", "completed"))))
+        _git(repo, "add", "-A")
+        _commit(repo, "phases")
+        rp.main()
+        out = capsys.readouterr().out
+        assert "확인 필요: a" in out and "시작할 phase 없음" not in out
         self.launch.assert_not_called()
 
 
@@ -251,6 +432,8 @@ class TestLaunch:
         assert popen.call_args.kwargs["cwd"] == wt
         assert Path(popen.call_args.kwargs["stdout"].name) == wt / "phases" / "a" / "run.log"
         assert popen.call_args.kwargs["env"]["PYTHONUNBUFFERED"] == "1"
+        # 지켜보는 쪽(--watch)을 Ctrl+C로 끊거나 세션이 끝나도 phase는 계속 돈다. 같은 프로세스 그룹이면 함께 죽는다.
+        assert popen.call_args.kwargs["start_new_session"] is True
         # execute.py가 스스로 표시를 남기기 전에 다시 실행해도 이 phase를 실행 중으로 본다.
         mark.assert_called_once_with(wt, "a", popen.return_value.pid)
 
@@ -263,3 +446,393 @@ class TestLaunch:
             with pytest.raises(RuntimeError, match="already exists"):
                 rp.launch(_phase("a"), tmp_path / "repo")
         popen.assert_not_called()
+
+
+PASSED = {"risk_score": 10, "risk_level": "low", "blocking": 0, "rounds": 0}
+
+
+@pytest.fixture
+def pipeline(tmp_path, monkeypatch):
+    """phase a·b는 독립이고 c는 a를 기다린다. phases/가 커밋된 저장소. 리뷰 통과 기록도 이 저장소의 것을 쓴다."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.setattr(rp.review, "ROOT", root)
+    monkeypatch.setattr(rp.review, "PASSED_FILE", root / ".git" / "harness-review" / "passed")
+    monkeypatch.setattr(rp.review, "RESULTS_DIR", root / ".git" / "harness-review" / "results")
+    _git(root, "init", "-q")
+    _git(root, "config", "user.name", "t")
+    _git(root, "config", "user.email", "t@t")
+    for name in ("a", "b", "c"):
+        (root / "phases" / name).mkdir(parents=True)
+        (root / "phases" / name / "index.json").write_text(json.dumps({"phase": name, "steps": []}, indent=2))
+    # execute.py처럼 줄을 나눠 쓴다. 한 줄짜리 index는 phase마다 같은 줄을 고쳐 merge가 충돌한다.
+    (root / "phases" / "index.json").write_text(
+        json.dumps(_index(_phase("a"), _phase("b"), _phase("c", depends_on=["a"])), indent=2))
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "phases")
+    return root
+
+
+def _start_work(root, name, files=None):
+    """execute.py가 worktree에서 일하는 것처럼 브랜치와 작업 파일을 만든다(아직 끝내지 않았다)."""
+    wt = root.parent / f"wt-{name}"
+    _git(root, "worktree", "add", "-q", str(wt), "-b", f"feat-{name}")
+    for rel, text in (files or {f"src/{name}.txt": f"{name}\n"}).items():
+        (wt / rel).parent.mkdir(parents=True, exist_ok=True)
+        (wt / rel).write_text(text)
+    return wt
+
+
+def _settle(root, name, status="completed", review=PASSED, recorded=None, archived=True):
+    """execute.py가 phase를 마무리한 것처럼 상태를 적고 커밋한다. 리뷰 게이트를 통과했으면 그 끝 커밋을 통과 기록에 남기고
+    리뷰 결과를 보관한다(recorded·archived로 따로 정할 수 있다)."""
+    wt = root.parent / f"wt-{name}"
+    top = json.loads((wt / "phases" / "index.json").read_text())
+    for entry in top["phases"]:
+        if entry["dir"] == name:
+            entry["status"] = status
+    (wt / "phases" / "index.json").write_text(json.dumps(top, indent=2))
+    detail = {"phase": name, "steps": [], **({"review": review} if review else {})}
+    (wt / "phases" / name / "index.json").write_text(json.dumps(detail, indent=2))
+    _git(wt, "add", "-A")
+    _git(wt, "commit", "-q", "-m", f"feat({name}): work")
+    is_passed = status == "completed" and bool(review) and review["blocking"] == 0
+    if is_passed if recorded is None else recorded:
+        head = _git(wt, "rev-parse", "HEAD").strip()
+        rp.review.record_passed(_git(root, "merge-base", "HEAD", head).strip(), head)
+        if archived:
+            rp.review.archive_result({"blocking": 0, "risk": {"level": review["risk_level"],
+                                                               "score": review["risk_score"]}}, head)
+    return wt
+
+
+def _statuses(root):
+    return {p["dir"]: p["status"] for p in json.loads((root / "phases" / "index.json").read_text())["phases"]}
+
+
+class TestMergePhase:
+    """리뷰를 통과한 phase를 사람 대신 merge한다. 못 하면 이유를 돌려주고 이 폴더는 그대로 둔다."""
+
+    @pytest.fixture(autouse=True)
+    def _not_running(self, monkeypatch):
+        monkeypatch.setattr(rp.phase_marker, "is_running", lambda worktree, name: False)
+
+    def test_passed_phase_is_merged_with_a_merge_commit(self, pipeline):
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a")
+        target = rp.current_branch(pipeline)
+        assert rp.merge_phase(pipeline, "a", wt, target) is None
+        assert (pipeline / "src" / "a.txt").exists() and _statuses(pipeline)["a"] == "completed"
+        assert len(_git(pipeline, "rev-list", "--parents", "-n", "1", "HEAD").split()) == 3
+        assert _git(pipeline, "log", "-1", "--format=%s").startswith("chore(a): merge")
+
+    @pytest.mark.parametrize("review", [None, {**PASSED, "blocking": 1}])
+    def test_phase_without_a_clean_review_is_not_merged(self, pipeline, review):
+        # 리뷰 없이 끝난 phase(--no-review)나 차단 지적이 남은 phase를 조용히 합치면 리뷰 게이트가 없는 것과 같다.
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a", review=review)
+        assert "리뷰" in rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert not (pipeline / "src" / "a.txt").exists()
+
+    def test_index_that_only_says_it_passed_is_not_enough(self, pipeline):
+        # worktree 안의 index.json은 그 phase의 worker가 고칠 수 있는 파일이다. 합치는 근거는 리뷰 게이트가
+        # 작업 폴더 밖(.git)에 남긴 통과 기록이다.
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a", review=PASSED, recorded=False)
+        assert "리뷰" in rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert not (pipeline / "src" / "a.txt").exists()
+
+    def test_commit_added_after_the_review_is_not_merged(self, pipeline):
+        # 통과한 것은 리뷰어가 본 그 커밋이다. 그 뒤에 붙은 커밋까지 함께 합치면 아무도 보지 않은 변경이 들어간다.
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a")
+        (wt / "src" / "late.txt").write_text("unreviewed\n")
+        _git(wt, "add", "-A")
+        _git(wt, "commit", "-q", "-m", "feat(a): after review")
+        assert "리뷰" in rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert not (pipeline / "src" / "late.txt").exists()
+
+    def test_conflict_is_reported_and_the_folder_is_left_as_it_was(self, pipeline):
+        (pipeline / "shared.txt").write_text("main\n")
+        _git(pipeline, "add", "-A")
+        _git(pipeline, "commit", "-q", "-m", "base")
+        _start_work(pipeline, "a", {"shared.txt": "from a\n"})
+        wt = _settle(pipeline, "a")
+        (pipeline / "shared.txt").write_text("moved on\n")
+        _git(pipeline, "commit", "-q", "-am", "main moves")
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert "충돌" in error and "shared.txt" in error
+        assert _git(pipeline, "status", "--porcelain") == ""
+        assert (pipeline / "shared.txt").read_text() == "moved on\n"
+
+    def test_uncommitted_edit_in_the_way_is_reported_and_kept(self, pipeline):
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a")
+        (pipeline / "phases" / "index.json").write_text("{}")   # 오케스트레이터가 고치던 중인 파일
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert "merge" in error and "충돌" not in error
+        assert (pipeline / "phases" / "index.json").read_text() == "{}"
+
+    @staticmethod
+    def _manual_merge_in_progress(root):
+        """사람이 다른 브랜치를 손으로 합치다 충돌을 풀어 둔(아직 커밋하지 않은) 상태."""
+        (root / "notes.txt").write_text("base\n")
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "-m", "notes")
+        main = rp.current_branch(root)
+        _git(root, "checkout", "-q", "-b", "manual")
+        (root / "notes.txt").write_text("theirs\n")
+        _git(root, "commit", "-q", "-am", "theirs")
+        _git(root, "checkout", "-q", main)
+        (root / "notes.txt").write_text("ours\n")
+        _git(root, "commit", "-q", "-am", "ours")
+        subprocess.run(["git", "merge", "manual"], cwd=root, capture_output=True)
+        (root / "notes.txt").write_text("resolved by hand\n")
+        _git(root, "add", "notes.txt")
+
+    def test_merge_someone_else_started_is_left_untouched(self, pipeline):
+        # 진행 중인 merge가 있으면 새 merge는 실패한다. 그 뒤처리로 merge를 취소하면 사람이 풀어 둔 충돌 해결이 사라진다.
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a")
+        self._manual_merge_in_progress(pipeline)
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert "진행 중" in error
+        assert _git(pipeline, "rev-parse", "-q", "--verify", "MERGE_HEAD").strip()
+        assert (pipeline / "notes.txt").read_text() == "resolved by hand\n"
+        assert "notes.txt" in _git(pipeline, "diff", "--cached", "--name-only")
+
+    def test_conflict_does_not_disturb_uncommitted_work(self, pipeline):
+        # 충돌은 이 폴더를 건드리기 전에 알아낸다. 합치다 말고 되돌리면 커밋하지 않은 변경을 복구하지 못할 수 있다.
+        (pipeline / "shared.txt").write_text("main\n")
+        (pipeline / "draft.md").write_text("v1\n")
+        _git(pipeline, "add", "-A")
+        _git(pipeline, "commit", "-q", "-m", "base")
+        _start_work(pipeline, "a", {"shared.txt": "from a\n"})
+        wt = _settle(pipeline, "a")
+        (pipeline / "shared.txt").write_text("moved on\n")
+        _git(pipeline, "commit", "-q", "-am", "main moves")
+        (pipeline / "draft.md").write_text("v2 — 아직 커밋하지 않았다\n")
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert "충돌" in error and "shared.txt" in error
+        assert (pipeline / "draft.md").read_text() == "v2 — 아직 커밋하지 않았다\n"
+        assert _git(pipeline, "status", "--porcelain").split() == ["M", "draft.md"]
+
+    @staticmethod
+    def _refuse_merge_commits(root):
+        hook = root / ".git" / "hooks" / "pre-merge-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+
+    def test_merge_that_stops_halfway_is_undone_when_the_folder_was_clean(self, pipeline):
+        self._refuse_merge_commits(pipeline)
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a")
+        assert "merge" in rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert _git(pipeline, "status", "--porcelain") == "" and not (pipeline / "src" / "a.txt").exists()
+
+    def test_merge_that_stops_halfway_is_not_undone_over_uncommitted_work(self, pipeline):
+        # 커밋하지 않은 변경이 있던 폴더에서 merge를 취소하면 그 변경을 되살리지 못할 수 있다. 그대로 두고 사람에게 알린다.
+        (pipeline / "draft.md").write_text("v1\n")
+        _git(pipeline, "add", "-A")
+        _git(pipeline, "commit", "-q", "-m", "draft")
+        self._refuse_merge_commits(pipeline)
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a")
+        (pipeline / "draft.md").write_text("v2 — 아직 커밋하지 않았다\n")
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert "git merge --abort" in error
+        assert (pipeline / "draft.md").read_text() == "v2 — 아직 커밋하지 않았다\n"
+
+    @pytest.mark.parametrize("level, limit, merged", [
+        ("medium", "high", True), ("high", "high", True), ("critical", "high", False),
+        ("high", "medium", False), ("medium", "low", False), ("low", "low", True)])
+    def test_only_risk_up_to_the_limit_is_merged_without_a_person(self, pipeline, level, limit, merged):
+        # critical은 상한을 어떻게 두어도 사람이 본다(REVIEW.md: RFC·ADR 링크 없으면 머지 차단).
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a", review={**PASSED, "risk_level": level, "risk_score": 50})
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline), limit)
+        assert (error is None) is merged
+        assert merged or ("위험도" in error and level in error)
+
+    def test_passed_phase_without_a_kept_review_result_is_left_for_a_person(self, pipeline):
+        # 위험도를 알 수 없으면 합치지 않는다. worktree의 index.json에 적힌 값은 그 phase의 worker가 고칠 수 있다.
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a", archived=False)
+        assert "위험도" in rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+
+    def test_merges_the_commit_that_was_checked_not_what_the_branch_points_to_later(self, pipeline, monkeypatch):
+        # 확인과 merge 사이에 브랜치에 커밋이 더 붙어도, 합쳐지는 것은 리뷰어가 본 그 커밋이다.
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a")
+        checked = _git(wt, "rev-parse", "HEAD").strip()
+        (wt / "src" / "late.txt").write_text("unreviewed\n")
+        _git(wt, "add", "-A")
+        _git(wt, "commit", "-q", "-m", "feat(a): slipped in after the check")
+        monkeypatch.setattr(rp, "reviewed_tip", lambda root, name, target: checked)
+        assert rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline)) is None
+        assert (pipeline / "src" / "a.txt").exists() and not (pipeline / "src" / "late.txt").exists()
+        assert _git(pipeline, "rev-parse", "HEAD^2").strip() == checked
+
+    def test_does_not_merge_into_a_branch_the_phases_did_not_start_from(self, pipeline):
+        target = rp.current_branch(pipeline)
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a")
+        _git(pipeline, "checkout", "-q", "-b", "other")
+        assert target in rp.merge_phase(pipeline, "a", wt, target)
+        assert not (pipeline / "src" / "a.txt").exists()
+
+
+class TestWatch:
+    """끝날 때까지 돈다: 띄우기 → 기다리기 → 통과한 phase merge → 다음 묶음. 사람이 정해야 하는 것만 남기고 끝난다."""
+
+    @pytest.fixture(autouse=True)
+    def _wired(self, monkeypatch):
+        self.alive = set()
+        self.started = []
+        self.naps = []
+        monkeypatch.setattr(rp.phase_marker, "is_running", lambda worktree, name: name in self.alive)
+        monkeypatch.setattr(rp, "launch", self._launch)
+        monkeypatch.setattr(rp, "_clock", lambda: 0.0)
+        self.outcome = {}       # phase → _settle에 넘길 인자(없으면 통과)
+        self.files = {}
+
+    def _launch(self, phase, root):
+        """띄우자마자 끝나는 execute.py."""
+        name = phase["dir"]
+        self.started.append(name)
+        _start_work(root, name, self.files.get(name))
+        _settle(root, name, **self.outcome.get(name, {}))
+
+    def _watch(self, root, limit=3):
+        return rp.watch(root, limit, 0, sleep=self.naps.append)
+
+    def test_merges_what_passed_and_starts_what_was_waiting(self, pipeline, capsys):
+        assert self._watch(pipeline) == 0
+        assert self.started == ["a", "b", "c"]
+        assert _statuses(pipeline) == {"a": "completed", "b": "completed", "c": "completed"}
+        assert all((pipeline / "src" / f"{name}.txt").exists() for name in "abc")
+        assert "merge됨(3): a, b, c" in capsys.readouterr().out
+
+    def test_waiting_phase_starts_from_the_merged_work_it_depends_on(self, pipeline):
+        seen = {}
+        real = self._launch
+
+        def launch(phase, root):
+            real(phase, root)
+            seen[phase["dir"]] = (root.parent / f"wt-{phase['dir']}" / "src" / "a.txt").exists()
+        rp.launch = launch
+        self._watch(pipeline)
+        assert seen["c"] is True
+
+    def test_waits_while_a_phase_is_still_running(self, pipeline):
+        def launch(phase, root):
+            self.started.append(phase["dir"])
+            _start_work(root, phase["dir"])
+            self.alive.add(phase["dir"])
+        rp.launch = launch
+
+        def nap(seconds):
+            self.naps.append(seconds)
+            if len(self.naps) >= 3:   # 세 번째로 들여다볼 때부터는 돌던 phase가 끝나 있다
+                for name in sorted(self.alive):
+                    _settle(pipeline, name)
+                self.alive.clear()
+        assert rp.watch(pipeline, 3, 7, sleep=nap) == 0
+        assert self.naps[:3] == [7, 7, 7] and _statuses(pipeline)["c"] == "completed"
+
+    def test_stuck_phase_is_left_for_a_person_and_the_rest_goes_on(self, pipeline, capsys):
+        self.outcome["a"] = {"status": "blocked", "review": {**PASSED, "blocking": 2}}
+        assert self._watch(pipeline) == 1
+        assert self.started == ["a", "b"] and _statuses(pipeline) == {"a": "pending", "b": "completed", "c": "pending"}
+        out = capsys.readouterr().out
+        assert "내 결정 필요(1)" in out and "a: " in out and "c: a 끝나기를 기다림" in out
+
+    def test_stuck_phases_do_not_hold_slots(self, pipeline):
+        self.outcome["a"] = {"status": "error", "review": None}
+        assert self._watch(pipeline, limit=1) == 1
+        assert self.started == ["a", "b"]
+
+    def test_phase_that_finished_without_review_is_not_merged(self, pipeline, capsys):
+        self.outcome["a"] = {"review": None}
+        assert self._watch(pipeline) == 1
+        assert _statuses(pipeline)["a"] == "pending" and "리뷰" in capsys.readouterr().out
+
+    def test_conflicting_phase_is_reported_and_the_other_is_kept(self, pipeline, capsys):
+        self.files = {"a": {"shared.txt": "a\n"}, "b": {"shared.txt": "b\n"}}
+        assert self._watch(pipeline) == 1
+        assert _statuses(pipeline) == {"a": "completed", "b": "pending", "c": "completed"}
+        assert _git(pipeline, "status", "--porcelain") == ""
+        assert "충돌" in capsys.readouterr().out
+
+    def test_uncommitted_phase_is_reported_once_and_the_watch_ends(self, repo, capsys):
+        # 띄울 수 없는 phase를 띄우려고 끝없이 돌지 않는다.
+        _git(repo, "config", "user.name", "t")
+        _git(repo, "config", "user.email", "t@t")
+        assert self._watch(repo) == 1
+        assert self.started == [] and self.naps == []
+        assert capsys.readouterr().out.count("커밋되지 않은") == 2   # a, b 한 번씩
+
+    def test_freshly_launched_phase_counts_as_running_until_it_marks_itself(self, pipeline, monkeypatch):
+        # herdr pane에서 띄운 execute.py는 조금 뒤에 실행 표시를 남긴다. 그 사이를 '죽었다'로 읽으면 안 된다.
+        clock = [0.0]
+        monkeypatch.setattr(rp, "_clock", lambda: clock[0])
+
+        def launch(phase, root):
+            self.started.append(phase["dir"])
+            _start_work(root, phase["dir"])            # 표시도 마무리 기록도 아직 없다
+        rp.launch = launch
+
+        def nap(seconds):
+            self.naps.append(seconds)
+            clock[0] += rp.LAUNCH_GRACE_SEC            # 여유 시간이 지나도 표시가 없으면 죽은 것이다
+        assert rp.watch(pipeline, 3, 1, sleep=nap) == 1
+        assert len(self.naps) == 1
+
+    def test_high_risk_merges_are_listed_for_a_look_before_push(self, pipeline, capsys):
+        self.outcome["b"] = {"review": {**PASSED, "risk_level": "high", "risk_score": 41}}
+        assert self._watch(pipeline) == 0
+        assert "b(high 41)" in capsys.readouterr().out
+
+    def test_critical_phase_waits_for_a_person_and_so_do_its_dependents(self, pipeline, capsys):
+        self.outcome["a"] = {"review": {**PASSED, "risk_level": "critical", "risk_score": 80}}
+        assert self._watch(pipeline) == 1
+        assert self.started == ["a", "b"] and _statuses(pipeline) == {"a": "pending", "b": "completed", "c": "pending"}
+        out = capsys.readouterr().out
+        assert "위험도 critical" in out and "c: a 끝나기를 기다림" in out
+
+    def test_risk_limit_from_the_settings_is_respected(self, pipeline):
+        self.outcome["a"] = {"review": {**PASSED, "risk_level": "high", "risk_score": 41}}
+        assert rp.watch(pipeline, 3, 0, "medium", sleep=self.naps.append) == 1
+        assert _statuses(pipeline)["a"] == "pending"
+
+    def test_phase_that_could_not_start_frees_its_slot_for_the_next(self, pipeline, capsys):
+        # 자리가 하나일 때 첫 phase를 띄우지 못했다고 끝내면, 띄울 수 있는 다음 phase가 '상한 도달'이라는 틀린 이유로 남는다.
+        real = self._launch
+
+        def launch(phase, root):
+            if phase["dir"] == "a":
+                raise RuntimeError("worktree 생성 실패: already exists")
+            real(phase, root)
+        rp.launch = launch
+        assert self._watch(pipeline, limit=1) == 1
+        assert self.started == ["b"] and _statuses(pipeline)["b"] == "completed"
+        out = capsys.readouterr().out
+        assert "already exists" in out and "상한" not in out
+
+    @pytest.mark.parametrize("status", ["blocked", "error"])
+    def test_phase_stuck_in_this_folder_is_not_reported_as_done(self, pipeline, capsys, status):
+        # execute.py를 이 폴더에서 직접 돌리다 막힌 phase는 worktree가 없다. 빼놓고 '할 일 없음, 성공'으로 끝내면 안 된다.
+        top = json.loads((pipeline / "phases" / "index.json").read_text())
+        top["phases"] = [{"dir": "a", "status": status}]
+        (pipeline / "phases" / "index.json").write_text(json.dumps(top, indent=2))
+        _git(pipeline, "commit", "-q", "-am", "a stuck here")
+        assert self._watch(pipeline) == 1
+        out = capsys.readouterr().out
+        assert "내 결정 필요(1)" in out and f"a: 이 폴더에서 {status}" in out
+
+    def test_nothing_to_do_ends_quietly(self, pipeline, capsys):
+        self._watch(pipeline)
+        capsys.readouterr()
+        assert self._watch(pipeline) == 0
+        assert "시작할 phase 없음" in capsys.readouterr().out

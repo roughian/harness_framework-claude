@@ -2,45 +2,79 @@
 """
 독립 phase 병렬 실행 — 지금 시작할 수 있는 phase를 parallel.max_worktrees개까지 worktree로 함께 띄운다.
 
-시작 조건: status가 pending이고, depends_on의 phase가 모두 completed(main에 merge됨)이며, 아직 띄우지 않았다.
-한 번 띄우고 끝난다. 앞선 phase를 merge한 뒤 다시 실행하면 다음 묶음이 시작된다.
+시작 조건: status가 pending이고, depends_on의 phase가 모두 completed(이 폴더의 브랜치에 merge됨)이며, 아직 띄우지 않았다.
+동시 실행 자리는 실제로 돌고 있는 phase만 쓴다. 끝나서 merge나 사람의 결정을 기다리는 phase, 죽은 phase는 자리를 비운다.
+
+--watch: 끝날 때까지 돈다. 띄우기 → 기다리기 → 리뷰를 통과한 phase를 merge → 다음 묶음 띄우기를 되풀이하고,
+  돌고 있는 것도 새로 띄울 것도 없으면 결과(merge된 것, 사람이 정해야 하는 것, 기다리는 것)를 모아 알리고 끝난다.
+  이유: 한 묶음이 끝날 때마다 누군가 merge하고 다시 실행해 주기를 기다리면, 그 사이가 통째로 빈 시간이 된다.
+  합치는 것은 리뷰 게이트를 통과한 커밋이고 위험도가 parallel.auto_merge_max_risk(기본 high) 이하인 phase뿐이다.
+  합치기 전에 충돌을 메모리에서 먼저 확인하므로, 충돌하는 phase 때문에 이 폴더가 바뀌는 일은 없다.
+--watch 없이는 한 번 띄우고 끝난다. 앞선 phase를 merge한 뒤 다시 실행하면 다음 묶음이 시작된다.
 
 worktree는 커밋된 내용으로 만들어진다. phases/ 파일이 커밋되지 않았으면 그 phase는 띄우지 않고 실패로 끝난다.
-띄운 phase가 끝내지 못하고 죽었으면 '멈춤'으로 알리고 그 자리를 비운다(다음 phase가 기다리지 않게).
+git이 무시하는 로컬 파일(.env 등)은 .worktreeinclude에 적힌 것만 새 worktree로 복사한다.
 
 Usage:
-    python3 scripts/run_phases.py [--dry-run]
+    python3 scripts/run_phases.py [--watch] [--dry-run]
 
-Exit code: 0 정상 / 1 띄우지 못한 phase나 멈춘 phase가 있음
+Exit code: --watch 없이 — 0 정상 / 1 띄우지 못한 phase나 끝내지 못하고 죽은 phase가 있음
+           --watch — 0 남은 phase가 모두 merge됨 / 1 사람이 정해야 하는 phase나 기다리는 phase가 남음
 """
 
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Optional
 
 import config as cfg
 import herdr_layout
 import phase_marker
+import review
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MAX_WORKTREES = 3
 # execute.py가 phase를 마무리하며 남기는 상태. 실행은 끝났고 merge나 사람의 결정을 기다린다.
 SETTLED_STATUSES = ("completed", "blocked", "error")
+# 띄운 phase가 끝내지 못하고 죽은 상태(phase_state). 실행 중이 아닌데 마무리 기록도 없다.
+STALLED = "stalled"
+RUNNING = "running"
+WATCH_POLL_SEC = 20
+# herdr pane에서 띄운 execute.py가 실행 표시를 남기기까지의 여유. 띄운 지 이 시간 안에는 표시가 없어도 돌고 있다고 본다.
+LAUNCH_GRACE_SEC = 60
+MERGE_MSG = "chore({name}): merge reviewed phase"
+# push 전에 사람이 리뷰 결과를 봐야 하는 위험도(execute.py --push가 push를 생략하는 등급과 같다).
+LOOK_BEFORE_PUSH_RISK = ("high", "critical")
+# execute.py를 이 폴더에서 직접 돌리다 끝내지 못한 phase의 상태. worktree가 없어 이 폴더의 index에만 남는다.
+STUCK_STATUSES = ("blocked", "error")
+# 새 worktree로 복사할, git이 무시하는 로컬 파일 목록(gitignore 문법). Claude Code가 자기 worktree에 쓰는 것과 같은 파일이다.
+WORKTREE_INCLUDE = ".worktreeinclude"
 
 
-def ready_phases(index: dict, running: set, limit: int, stalled: frozenset = frozenset()) -> tuple:
+def _clock() -> float:
+    return time.monotonic()
+
+
+def read_index(root: Path) -> dict:
+    return json.loads((root / "phases" / "index.json").read_text(encoding="utf-8"))
+
+
+def ready_phases(index: dict, running: set, limit: int, idle: frozenset = frozenset()) -> tuple:
     """(지금 띄울 phase 목록, 기다리는 이유 목록). limit은 동시 실행 상한(running 포함).
-    stalled(죽은 채 worktree만 남은 phase)는 다시 띄우지도, 상한에 세지도 않는다."""
+    idle(돌지 않는 채 worktree만 남은 phase: 죽었거나, 끝나서 merge·사람의 결정을 기다린다)은 다시 띄우지도,
+    상한에 세지도 않는다."""
     status = {p["dir"]: p.get("status") for p in index.get("phases", [])}
     # merge가 끝난 phase의 worktree는 남아 있어도 돌고 있지 않다.
     running = {name for name in running if status.get(name) != "completed"}
     ready, waiting = [], []
     for phase in index.get("phases", []):
         name = phase["dir"]
-        if status[name] != "pending" or name in running or name in stalled:
+        if status[name] != "pending" or name in running or name in idle:
             continue
         pending_deps = [d for d in phase.get("depends_on", []) if status.get(d) != "completed"]
         if pending_deps:
@@ -73,10 +107,166 @@ def worktree_status(worktree: Path, name: str) -> str:
     return next((p.get("status", "pending") for p in index.get("phases", []) if p.get("dir") == name), "pending")
 
 
+def phase_state(worktree: Path, name: str) -> str:
+    """띄운 phase의 지금 상태. running(돌고 있음) / completed·blocked·error(마무리됨: merge나 사람의 결정을 기다린다) /
+    stalled(끝내지 못하고 죽음)."""
+    if phase_marker.is_running(worktree, name):
+        return RUNNING
+    status = worktree_status(worktree, name)
+    return status if status in SETTLED_STATUSES else STALLED
+
+
 def is_stalled(worktree: Path, name: str) -> bool:
     """띄운 phase가 끝내지 못하고 죽었는가: 실행 중이 아닌데 마무리 기록도 없다.
     마무리된 phase(SETTLED_STATUSES)는 merge나 사람의 결정을 기다리는 중이라 멈춘 것이 아니다."""
-    return not phase_marker.is_running(worktree, name) and worktree_status(worktree, name) not in SETTLED_STATUSES
+    return phase_state(worktree, name) == STALLED
+
+
+def launched_states(root: Path, index: dict) -> dict:
+    """{phase: (worktree 경로, 상태)}. 이 폴더의 index에서 아직 pending인 것만 본다.
+    이미 merge된 phase(completed)의 worktree는 남아 있을 뿐이다."""
+    status = {p["dir"]: p.get("status") for p in index.get("phases", [])}
+    return {name: (path, phase_state(path, name)) for name, path in launched_phases(root).items()
+            if status.get(name) == "pending"}
+
+
+def plan_waves(index: dict, blocked: frozenset = frozenset()) -> tuple:
+    """(묶음 목록, 시작할 수 없는 phase 목록). 묶음은 함께 시작할 수 있는 pending phase 이름들이고,
+    앞 묶음이 merge되면 다음 묶음이 시작된다. 막힌 phase, 없는 phase, 서로를 기다리는 phase와 그 뒤의 것은 시작할 수 없다.
+    blocked: 띄웠지만 worktree에서 막히거나 죽은 phase(이 폴더의 index에는 아직 pending으로 남아 있다)."""
+    phases = index.get("phases", [])
+    status = {p["dir"]: p.get("status") for p in phases}
+    waits = {p["dir"]: [d for d in p.get("depends_on", []) if status.get(d) != "completed"]
+             for p in phases if status[p["dir"]] == "pending"}
+    waves, placed = [], set()
+    while True:
+        wave = [name for name, deps in waits.items()
+                if name not in placed and name not in blocked and all(d in placed for d in deps)]
+        if not wave:
+            return waves, [name for name in waits if name not in placed]
+        waves.append(wave)
+        placed.update(wave)
+
+
+def stuck_phases(states: dict) -> frozenset:
+    """띄웠지만 사람이 풀어 줘야 다시 도는 phase(막힘·오류·죽음)."""
+    return frozenset(name for name, (_, state) in states.items() if state in ("blocked", "error", STALLED))
+
+
+def print_plan(index: dict, limit: int, blocked: frozenset = frozenset()) -> None:
+    waves, stuck = plan_waves(index, blocked)
+    count = sum(len(wave) for wave in waves)
+    if not count and not stuck:
+        return
+    widest = max((len(wave) for wave in waves), default=0)
+    print(f"계획: 남은 phase {count + len(stuck)}개, {len(waves)}묶음, 한 번에 최대 {min(widest, limit)}개")
+    for number, wave in enumerate(waves, 1):
+        print(f"  {number}묶음: {', '.join(wave)}")
+    if stuck:
+        print(f"  시작할 수 없음: {', '.join(stuck)} — 막혔거나, 막힌 phase·없는 phase·서로를 기다리는 phase 뒤에 있다")
+    if count > 2 and len(waves) == count:
+        print("  모든 phase가 한 줄로 이어져 있어 하나씩만 돈다. 서로의 산출물이 정말 필요한 것만 depends_on에 남긴다")
+
+
+def current_branch(root: Path) -> str:
+    """이 폴더가 올라가 있는 브랜치. 브랜치 위가 아니면(detached HEAD) 빈 문자열."""
+    r = subprocess.run(["git", "symbolic-ref", "--short", "-q", "HEAD"], cwd=root, capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def _git_out(root: Path, *args) -> str:
+    """git 명령의 출력. 실패하면 빈 문자열."""
+    r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def reviewed_tip(root: Path, name: str, target: str) -> str:
+    """리뷰 게이트를 통과한 feat-<name>의 끝 커밋. 통과 기록이 없으면 빈 문자열.
+    execute.py의 리뷰 게이트는 차단 지적 없이 끝나면 그 커밋을 작업 폴더 밖(.git/harness-review/passed)에 남긴다.
+    worktree 안의 index.json은 그 phase의 worker가 고칠 수 있는 파일이라 합치는 근거로 쓰지 않는다.
+    통과 뒤에 커밋이 더 붙은 브랜치도 통과로 보지 않는다."""
+    head = _git_out(root, "rev-parse", "--verify", "-q", f"feat-{name}^{{commit}}")
+    base = _git_out(root, "merge-base", target, head) if head else ""
+    return head if base and review.is_passed(base, head) else ""
+
+
+def tip_risk(head: str) -> tuple:
+    """(위험도 등급, 점수). 그 커밋의 리뷰 결과 보관본(.git/harness-review/results)에서 읽는다. 없으면 ("", None)."""
+    risk = (review.load_result(head) or {}).get("risk") or {}
+    return risk.get("level") or "", risk.get("score")
+
+
+def is_merging(root: Path) -> bool:
+    return bool(_git_out(root, "rev-parse", "-q", "--verify", "MERGE_HEAD"))
+
+
+def merge_conflicts(root: Path, target: str, branch: str) -> tuple:
+    """(충돌 파일 목록, 확인하지 못한 이유). 실제로 합치기 전에 메모리에서 합쳐 본다(git merge-tree, git 2.38 이상).
+    이 폴더와 index를 건드리지 않으므로, 충돌하는 브랜치 때문에 진행 중인 작업이 흔들리지 않는다."""
+    r = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", target, branch],
+                       cwd=root, capture_output=True, text=True)
+    if r.returncode == 0:
+        return [], ""
+    lines = r.stdout.splitlines()
+    files = lines[1:lines.index("")] if "" in lines else lines[1:]
+    if files:
+        return files, ""
+    detail = (r.stderr or r.stdout).strip().splitlines()
+    return [], detail[0] if detail else "git merge-tree 실패"
+
+
+def merge_phase(root: Path, name: str, worktree: Path, target: str,
+                max_risk: str = cfg.DEFAULT_AUTO_MERGE_MAX_RISK) -> Optional[str]:
+    """끝난 phase의 브랜치를 target에 merge한다. 했으면 None, 못 했으면 사람이 읽을 이유.
+    리뷰 게이트를 통과한 커밋이고 위험도가 max_risk 이하일 때만 합친다. 못 합칠 때는 이 폴더에 있던 것
+    (커밋하지 않은 변경, 사람이 하던 merge)을 건드리지 않는다."""
+    head = reviewed_tip(root, name, target)
+    if not head:
+        return (f"리뷰를 통과한 기록이 없다(리뷰 없이 돌았거나, 차단 지적이 남았거나, 통과 뒤에 커밋이 더 붙었다). "
+                f"{worktree}/phases/{name}/review.json을 확인하고 사람이 정한다")
+    level, _ = tip_risk(head)
+    allowed = cfg.AUTO_MERGE_RISK_LEVELS[:cfg.AUTO_MERGE_RISK_LEVELS.index(max_risk) + 1]
+    if level not in allowed:
+        return (f"위험도 {level or '알 수 없음'}: 사람이 {worktree}/phases/{name}/review.json을 확인한 뒤 "
+                f"feat-{name}를 직접 merge한다(사람 없이 합치는 상한은 parallel.auto_merge_max_risk={max_risk})")
+    if current_branch(root) != target:
+        return f"이 폴더의 브랜치가 {target}에서 바뀌었다. {target}로 돌아온 뒤 다시 실행한다"
+    # 진행 중인 merge가 있으면 새 merge는 실패한다. 그 뒤처리로 취소하면 사람이 풀어 둔 충돌 해결이 사라진다.
+    if is_merging(root):
+        return "이 폴더에서 다른 merge가 진행 중이다. 그 merge를 끝내거나 취소한 뒤 다시 실행한다"
+    # 브랜치 이름이 아니라 확인한 그 커밋을 합친다. 확인과 merge 사이에 브랜치에 커밋이 더 붙어도 들어오지 않는다.
+    conflicts, probe_error = merge_conflicts(root, target, head)
+    if conflicts:
+        return f"merge 충돌({', '.join(conflicts)}). feat-{name}를 직접 merge해 충돌을 푼 뒤 다시 실행한다"
+    if probe_error:
+        return f"merge를 미리 확인하지 못했다: {probe_error}"
+    was_clean = not _git_out(root, "status", "--porcelain", "--untracked-files=no")
+    r = subprocess.run(["git", "merge", "--no-ff", "-m", MERGE_MSG.format(name=name), head],
+                       cwd=root, capture_output=True, text=True)
+    if r.returncode == 0:
+        return None
+    lines = (r.stderr or r.stdout).strip().splitlines()
+    detail = lines[0] if lines else "git merge 실패"
+    if not is_merging(root):
+        # git이 시작하지 않고 거절했다(커밋하지 않은 변경이 겹침 등). 이 폴더는 그대로다.
+        return f"merge하지 못했다: {detail}. 원인을 해결한 뒤 다시 실행한다"
+    if was_clean:
+        # 이번 호출이 시작한 merge이고 그 전에 커밋하지 않은 변경이 없었다. 되돌려도 잃는 것이 없다.
+        subprocess.run(["git", "merge", "--abort"], cwd=root, capture_output=True)
+        return f"merge가 도중에 멈춰 되돌렸다: {detail}. 원인을 해결한 뒤 다시 실행한다"
+    return (f"merge가 도중에 멈췄다: {detail}. 이 폴더에 커밋하지 않은 변경이 있어 되돌리지 않았다"
+            "(되돌리면 그 변경을 되살리지 못할 수 있다). 직접 마무리하거나(git commit) 취소한다(git merge --abort)")
+
+
+def stuck_here(index: dict) -> dict:
+    """{phase: 상태}. 이 폴더의 index에서 blocked·error로 끝난 phase(execute.py를 이 폴더에서 직접 돌린 경우).
+    worktree가 없어 launched_states에 잡히지 않는다. 빼놓으면 막힌 phase가 있는데도 '할 일 없음'으로 보인다."""
+    return {p["dir"]: p["status"] for p in index.get("phases", []) if p.get("status") in STUCK_STATUSES}
+
+
+def describe_stuck_here(name: str, status: str) -> str:
+    return (f"이 폴더에서 {status}로 끝났다. phases/{name}/index.json의 사유를 해결하고 "
+            f"python3 scripts/execute.py {name}을 다시 실행한다")
 
 
 def uncommitted_phase_files(root: Path, name: str) -> list:
@@ -96,6 +286,37 @@ def _pin_review_base(index_file: Path, start: str) -> None:
     index_file.write_text(json.dumps(index, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def copy_ignored_includes(root: Path, worktree: Path) -> list:
+    """새 worktree에 없는 로컬 파일을 가져간다: WORKTREE_INCLUDE의 패턴에 맞고 git이 무시하는 파일(.env 등).
+    worktree에는 커밋된 내용만 들어가므로, 이것이 없으면 환경 파일이 필요한 테스트가 phase마다 실패한다.
+    무시되지 않는 파일은 복사하지 않는다(커밋으로 넘어가야 한다). 이름이 패턴에 맞는 폴더(`.env*`에 맞는 가상환경 `.env/`)는
+    통째로 복사하지 않고 알린다. 반환: 복사한 상대 경로."""
+    include = root / WORKTREE_INCLUDE
+    if not include.exists():
+        return []
+    # --directory: 이름이 패턴에 맞는 폴더는 내용을 펼치지 않고 `폴더/` 한 줄로 낸다(그 안의 파일은 목록에 없다).
+    listed = subprocess.run(["git", "ls-files", "-z", "--others", "--ignored", "--directory",
+                             f"--exclude-from={include}"], cwd=root, capture_output=True, text=True).stdout
+    entries = [entry for entry in listed.split("\0") if entry]
+    files = [entry for entry in entries if not entry.endswith("/")]
+    # git은 맞는 파일·폴더를 담은 미추적 상위 폴더도 `폴더/`로 함께 낸다. 아래에 다른 항목이 없는 폴더만이 이름이 맞는 폴더다.
+    whole_folders = [entry for entry in entries if entry.endswith("/")
+                     and not any(other != entry and other.startswith(entry) for other in entries)]
+    if whole_folders:
+        print(f"  {WORKTREE_INCLUDE}: 폴더는 통째로 복사하지 않는다({', '.join(whole_folders)}). "
+              "필요한 파일이 있으면 파일 패턴으로 적는다")
+    if not files:
+        return []
+    ignored = subprocess.run(["git", "check-ignore", "-z", "--stdin"], cwd=root, input="\0".join(files) + "\0",
+                             capture_output=True, text=True).stdout
+    copied = [rel for rel in ignored.split("\0") if rel]
+    for rel in copied:
+        target = worktree / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / rel, target)
+    return copied
+
+
 def launch(phase: dict, root: Path) -> None:
     name = phase["dir"]
     wt = root.parent / f"wt-{name}"
@@ -103,66 +324,185 @@ def launch(phase: dict, root: Path) -> None:
     r = subprocess.run(["git", "worktree", "add", str(wt), "-b", f"feat-{name}", start],
                        cwd=root, capture_output=True, text=True)
     if r.returncode != 0:
-        raise RuntimeError(f"{name} worktree 생성 실패: {r.stderr.strip()}")
+        raise RuntimeError(f"worktree 생성 실패: {r.stderr.strip()}")
     _pin_review_base(wt / "phases" / name / "index.json", start)
+    copied = copy_ignored_includes(root, wt)
+    if copied:
+        print(f"  {name}: 무시되는 로컬 파일 {len(copied)}개 복사({WORKTREE_INCLUDE})")
     if os.environ.get("HERDR_PANE_ID"):
         pane = herdr_layout.split_pane(wt, label=f"phase:{name}")
         subprocess.run(["herdr", "pane", "run", pane, f"python3 scripts/execute.py {name}"], check=True)
         return
     log = wt / "phases" / name / "run.log"
     log.parent.mkdir(parents=True, exist_ok=True)
+    # 새 세션으로 띄운다. 이 스크립트(--watch)를 Ctrl+C로 끊거나 부른 쪽이 끝나도 phase는 계속 돈다.
     proc = subprocess.Popen(["python3", "scripts/execute.py", name], cwd=wt, stdout=log.open("w"),
-                            stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUNBUFFERED": "1"})
+                            stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUNBUFFERED": "1"},
+                            start_new_session=True)
     # execute.py가 스스로 실행 표시를 남기기 전에 다시 실행해도 이 phase를 실행 중으로 본다.
     phase_marker.write(wt, name, proc.pid)
     print(f"  {name}: 백그라운드 실행, 로그 {log}")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="독립 phase 병렬 실행")
-    parser.add_argument("--dry-run", action="store_true", help="띄울 phase만 출력")
-    args = parser.parse_args()
+def start_phase(phase: dict, root: Path, dry_run: bool = False) -> Optional[str]:
+    """phase 하나를 띄운다. 띄우지 못했으면 이유를 돌려준다."""
+    name = phase["dir"]
+    uncommitted = uncommitted_phase_files(root, name)
+    if uncommitted:
+        return (f"커밋되지 않은 파일이 있어 띄우지 않았다({', '.join(uncommitted)}). "
+                "worktree에는 커밋된 내용만 들어간다. 커밋한 뒤 다시 실행한다")
+    print(f"시작: {name} (../wt-{name}, feat-{name})")
+    if dry_run:
+        return None
+    try:
+        launch(phase, root)
+    except RuntimeError as err:
+        return str(err)
+    return None
 
-    index_file = ROOT / "phases" / "index.json"
-    if not index_file.exists():
-        raise SystemExit(f"{index_file} 없음 — /harness D절로 phase를 먼저 만든다")
-    index = json.loads(index_file.read_text(encoding="utf-8"))
-    status = {p["dir"]: p.get("status") for p in index.get("phases", [])}
-    limit = cfg.load_config().get("parallel", {}).get("max_worktrees", DEFAULT_MAX_WORKTREES)
-    launched = launched_phases(ROOT)
-    stalled = {name: path for name, path in launched.items()
-               if status.get(name) == "pending" and is_stalled(path, name)}
-    ready, waiting = ready_phases(index, set(launched) - set(stalled), limit, frozenset(stalled))
 
-    is_failed = bool(stalled)
+def describe_idle(name: str, path: Path, state: str) -> str:
+    """돌지 않는 채 worktree만 남은 phase를 어떻게 해야 하는지."""
+    if state == STALLED and not path.is_dir():
+        return (f"worktree 폴더({path})가 없다. git worktree prune으로 등록을 지우고, "
+                f"feat-{name} 브랜치에 남길 작업이 없으면 브랜치도 지운 뒤 다시 실행한다")
+    if state == STALLED:
+        return (f"{path}에서 끝내지 못하고 멈췄다. {path}/phases/{name}/run.log를 확인하고 "
+                f"그 폴더에서 python3 scripts/execute.py {name}을 다시 실행한다")
+    if state == "completed":
+        return f"끝났다. 리뷰 결과를 확인하고 feat-{name}를 merge한 뒤 다시 실행한다(--watch는 통과한 phase를 스스로 merge한다)"
+    return (f"{state}로 끝났다. {path}/phases/{name}/index.json의 사유를 해결하고 "
+            f"그 폴더에서 python3 scripts/execute.py {name}을 다시 실행한다")
+
+
+IDLE_LABELS = {STALLED: "멈춤", "completed": "merge 대기"}
+
+
+def run_once(root: Path, limit: int, dry_run: bool) -> int:
+    """지금 시작할 수 있는 phase를 한 번 띄우고 끝난다."""
+    index = read_index(root)
+    states = launched_states(root, index)
+    running = {name for name, (_, state) in states.items() if state == RUNNING}
+    ready, waiting = ready_phases(index, running, limit, frozenset(set(states) - running))
+    if dry_run:
+        print_plan(index, limit, stuck_phases(states))
+
+    is_failed = any(state == STALLED for _, state in states.values())
     for phase in ready:
-        name = phase["dir"]
-        uncommitted = uncommitted_phase_files(ROOT, name)
-        if uncommitted:
-            print(f"오류: {name} — 커밋되지 않은 파일이 있어 띄우지 않았다({', '.join(uncommitted)}). "
-                  "worktree에는 커밋된 내용만 들어간다. 커밋한 뒤 다시 실행한다")
-            is_failed = True
-            continue
-        print(f"시작: {name} (../wt-{name}, feat-{name})")
-        if args.dry_run:
-            continue
-        try:
-            launch(phase, ROOT)
-        except RuntimeError as err:
-            print(f"오류: {err}")
+        error = start_phase(phase, root, dry_run)
+        if error:
+            print(f"오류: {phase['dir']} — {error}")
             is_failed = True
     for line in waiting:
         print(f"대기: {line}")
-    for name, path in stalled.items():
-        if not path.is_dir():
-            print(f"멈춤: {name} — worktree 폴더({path})가 없다. git worktree prune으로 등록을 지우고, "
-                  f"feat-{name} 브랜치에 남길 작업이 없으면 브랜치도 지운 뒤 다시 실행한다")
-            continue
-        print(f"멈춤: {name} — {path}에서 끝내지 못하고 멈췄다. {path}/phases/{name}/run.log를 확인하고 "
-              f"그 폴더에서 python3 scripts/execute.py {name}을 다시 실행한다")
-    if not ready and not waiting and not stalled:
+    for name, (path, state) in states.items():
+        if state != RUNNING:
+            print(f"{IDLE_LABELS.get(state, '확인 필요')}: {name} — {describe_idle(name, path, state)}")
+    stuck = stuck_here(index)
+    for name, status in stuck.items():
+        print(f"확인 필요: {name} — {describe_stuck_here(name, status)}")
+    if not ready and not waiting and not states and not stuck:
         print("시작할 phase 없음")
     return 1 if is_failed else 0
+
+
+def watch(root: Path, limit: int, poll_sec: float = WATCH_POLL_SEC,
+          max_risk: str = cfg.DEFAULT_AUTO_MERGE_MAX_RISK, sleep=time.sleep) -> int:
+    """끝날 때까지 돈다: 띄우기 → 기다리기 → 리뷰를 통과한 phase를 merge → 다음 묶음 띄우기.
+    돌고 있는 phase도 새로 띄울 phase도 없으면 결과를 모아 알리고 끝난다. 상태를 따로 들고 있지 않으므로,
+    도중에 끊겨도 다시 실행하면 돌고 있는 phase와 끝난 phase를 worktree에서 읽어 이어 간다."""
+    target = current_branch(root)
+    if not target:
+        print("오류: 이 폴더가 브랜치 위에 있지 않다(detached HEAD). phase를 합칠 브랜치로 옮긴 뒤 다시 실행한다")
+        return 1
+    index = read_index(root)
+    print_plan(index, limit, stuck_phases(launched_states(root, index)))
+    problems, merged, started_at = {}, [], {}
+    while True:
+        index = read_index(root)
+        states = launched_states(root, index)
+        for name, (path, state) in states.items():
+            if state != "completed" or name in problems:
+                continue
+            error = merge_phase(root, name, path, target, max_risk)
+            if error:
+                problems[name] = error
+                print(f"merge 못 함: {name} (이유는 끝날 때 모아 알린다)")
+            else:
+                # 방금 만든 merge 커밋의 둘째 부모가 합쳐진 그 커밋이다.
+                merged.append((name, *tip_risk(_git_out(root, "rev-parse", "HEAD^2"))))
+                print(f"merge: {name} → {target}")
+        index = read_index(root)   # merge가 이 폴더의 index를 바꿨다
+        states = launched_states(root, index)
+        now = _clock()
+        # 방금 띄운 phase는 실행 표시를 남기기 전일 수 있다. 여유 시간 안에는 돌고 있다고 본다.
+        is_starting = lambda name: now - started_at.get(name, float("-inf")) < LAUNCH_GRACE_SEC
+        running = {name for name, (_, state) in states.items()
+                   if state == RUNNING or (state == STALLED and is_starting(name))}
+        ready, waiting = ready_phases(index, running, limit, frozenset((set(states) - running) | set(problems)))
+        is_start_failed = False
+        for phase in ready:
+            name = phase["dir"]
+            error = start_phase(phase, root)
+            if error:
+                problems[name] = error
+                is_start_failed = True
+                print(f"띄우지 못함: {name} (이유는 끝날 때 모아 알린다)")
+            else:
+                started_at[name] = _clock()
+                running.add(name)
+        if running:
+            sleep(poll_sec)
+        elif not is_start_failed:
+            break
+        # 띄우지 못한 phase가 비운 자리에 다른 phase가 들어갈 수 있다. 기다리지 않고 다시 고른다
+        # (띄우지 못한 phase는 problems에 들어가 다시 고르지 않으므로 이 되풀이는 끝난다).
+
+    attention = {name: problems.get(name) or describe_idle(name, path, state) for name, (path, state) in states.items()}
+    attention.update({name: reason for name, reason in problems.items() if name not in attention})
+    attention.update({name: describe_stuck_here(name, status) for name, status in stuck_here(index).items()
+                      if name not in attention})
+    return report(merged, attention, waiting)
+
+
+def report(merged: list, attention: dict, waiting: list) -> int:
+    """--watch가 끝날 때의 결과. 사람이 먼저 봐야 할 것(내 결정 필요)을 따로 모은다.
+    merged는 (phase, 위험도 등급, 점수) 목록이다."""
+    if not merged and not attention and not waiting:
+        print("시작할 phase 없음")
+        return 0
+    print("\n== 결과 ==")
+    if merged:
+        print(f"merge됨({len(merged)}): {', '.join(name for name, _, _ in merged)}")
+    if attention:
+        print(f"내 결정 필요({len(attention)}):")
+        for name, reason in attention.items():
+            print(f"  - {name}: {reason}")
+    if waiting:
+        print(f"기다림({len(waiting)}):")
+        for line in waiting:
+            print(f"  - {line}")
+    risky = [f"{name}({level} {score})" for name, level, score in merged if level in LOOK_BEFORE_PUSH_RISK]
+    if risky:
+        print(f"push 전에 리뷰 결과 확인(위험도 high 이상): {', '.join(risky)}")
+    return 1 if attention or waiting else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="독립 phase 병렬 실행")
+    parser.add_argument("--dry-run", action="store_true", help="계획(묶음)과 지금 띄울 phase만 출력")
+    parser.add_argument("--watch", action="store_true",
+                        help="끝날 때까지 돈다: 통과한 phase를 merge하고 다음 묶음을 띄운다")
+    parser.add_argument("--poll-sec", type=float, default=WATCH_POLL_SEC, help="--watch가 상태를 다시 보는 간격(초)")
+    args = parser.parse_args()
+
+    if not (ROOT / "phases" / "index.json").exists():
+        raise SystemExit(f"{ROOT / 'phases' / 'index.json'} 없음 — /harness D절로 phase를 먼저 만든다")
+    config = cfg.load_config()
+    limit = config.get("parallel", {}).get("max_worktrees", DEFAULT_MAX_WORKTREES)
+    if args.watch and not args.dry_run:
+        return watch(ROOT, limit, args.poll_sec, cfg.auto_merge_max_risk(config))
+    return run_once(ROOT, limit, args.dry_run)
 
 
 if __name__ == "__main__":
