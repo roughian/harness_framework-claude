@@ -1,0 +1,20 @@
+`/harness`의 G 절이다. 전체 지도와 오케스트레이터 원칙은 같은 폴더의 `SKILL.md`에 있다.
+
+# G. 리뷰가 도는 곳 (3곳)
+
+| 시점 | 장치 | 리뷰 범위 | 막는 조건 |
+|---|---|---|---|
+| phase 끝 | `scripts/execute.py` 리뷰 게이트 | 첫 리뷰 → 수정 → 검증 리뷰(수정분만), 최대 2번 | 차단 지적이 남음(REVIEW.md 차단 규칙) → blocked |
+| `git push` | `.githooks/pre-push` → `scripts/git_review_gate.py` | push 범위. 이미 통과한 범위(`.git/harness-review/passed`)는 건너뛰고, 직전 push에서 막혔으면 그 지적과 수정분만 검증한다. 검증 2회 뒤에도 남으면 리뷰를 멈추고 사람에게 넘긴다(다시 리뷰: `.review/latest.json` 삭제, 받아들이지 않음: 사람이 자기 터미널에서 `HARNESS_SKIP_GIT_REVIEW=1 git push`) | 차단 지적, 리뷰어 전원 실패, 새 브랜치의 기준(main·origin/main) 없음 |
+| PR을 연 뒤 | `python3 scripts/pr_review.py --pr <번호>` (이 Mac에서) | 리뷰하지 않는다. push 때 남은 결과(`.git/harness-review/results/<커밋>.json`)를 붙인다 | 위험도 라벨·코멘트·상태 체크 `AI Review`. 차단 지적이나 critical의 RFC/ADR 링크 누락이면 failure |
+
+- 리뷰어는 리뷰 대상이 아니라 **기준 커밋(base)의 REVIEW.md**로 판정한다(`review.py`가 프롬프트에 붙인다). 변경이 자기를 판정하는 기준을 고칠 수 없게 하기 위해서다. REVIEW.md를 고친 변경은 merge된 뒤의 리뷰부터 새 기준이 적용된다.
+- 게이트 자체(REVIEW.md, `harness.config.json`, 리뷰·실행 스크립트, 훅, `.claude/`)를 고친 변경은 크기와 관계없이 교차 리뷰한다(`review.full_review_paths`).
+- 이 프로젝트의 게이트는 `/review`(= `scripts/review.py`)다. Claude Code 내장 `/code-review`는 REVIEW.md를 읽지 않고(CLAUDE.md만 따른다) 통과 기록도 남기지 않으므로, 추가로 한 번 더 보는 용도로만 쓴다.
+- 커밋에는 리뷰를 걸지 않는다. 커밋마다 리뷰하면 가장 느려지고, push 전 리뷰와 겹친다.
+- 로컬 게이트는 **실수로 리뷰를 건너뛰는 것**만 막는다(dangerous-cmd-guard가 AI 세션의 `--no-verify`와 `HARNESS_SKIP_GIT_REVIEW=`를 막는다). 의도적 우회는 막지 않는다. GitHub 상태 체크 `AI Review`는 표시용이다(merge를 막지 않는다).
+- 설치: 저장소를 받으면 `scripts/install_git_hooks.sh`를 한 번 실행한다(`core.hooksPath=.githooks`).
+- Claude가 push할 때는 `run_in_background`로 실행한다. pre-push 리뷰가 Bash timeout보다 길 수 있다.
+- 리뷰어(codex·claude)는 이 Mac의 로그인(OAuth)으로 돈다. API 키나 GitHub Actions가 필요 없다. PR 단계도 리뷰를 다시 돌리지 않는다(기록이 없는 커밋만 지금 리뷰).
+- merge를 막으려면(선택) GitHub 저장소 Settings → Branches → main 규칙 → "Require status checks to pass"에서 `AI Review`를 고른다. 이 체크는 `pr_review.py`를 한 번 실행한 뒤부터 목록에 나타난다.
+- `harness.config.json`의 `github.reviewers`(medium), `seniors`(high·critical), `notify`(critical 알림)는 사람 리뷰어의 GitHub 아이디다. 혼자 개발하면 비워 둔다(비어 있으면 아무것도 하지 않는다).
