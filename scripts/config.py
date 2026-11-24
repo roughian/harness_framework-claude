@@ -1,11 +1,13 @@
 """
-harness.config.json 로더 — worker/reviewers의 모델 선택 기록·effort와 timeout.
+harness.config.json 로더 — worker/reviewers의 모델 선택 기록·effort·권한 모드와 timeout.
 
 모델은 고정하지 않는다. 오케스트레이터(사용자가 처음 명령한 세션)가 실행 전에
 artificialanalysis.ai/models를 보고 골라 기록한다. 비어 있으면 CLI 기본 모델을 쓴다.
+effort는 역할마다 고른다. 첫 시도는 낮게 두고, 재시도 때만 worker의 escalation 사다리로 올린다.
 """
 
 import json
+import os
 from datetime import date
 from pathlib import Path
 from typing import Optional
@@ -17,10 +19,27 @@ SINGLE_ROLES = ("worker",)
 SUPPORTED_CLIS = ("claude", "codex")
 ROLE_KEYS = ("cli", "model", "effort")
 TIMEOUT_KEYS = ("step", "review")
+# claude CLI의 --effort 값. codex의 단계 이름은 다르므로 claude 역할에만 검사한다.
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+ESCALATION_KEYS = ("model", "effort")
+# plan은 고칠 수 없고, default는 -p에서 dontAsk와 같다(물어볼 사람이 없어 거부된다).
+WORKER_PERMISSION_MODES = ("auto", "bypassPermissions", "acceptEdits", "dontAsk")
+DEFAULT_WORKER_PERMISSION_MODE = "auto"
+# claude는 이 환경 변수를 --effort보다 먼저 본다. 남겨 두면 역할별 effort가 조용히 무시된다.
+EFFORT_ENV = "CLAUDE_CODE_EFFORT_LEVEL"
+# run_phases.py --watch가 사람 없이 merge하는 위험도의 상한으로 고를 수 있는 값(낮은 순).
+# critical은 고를 수 없다(REVIEW.md: RFC·ADR 링크가 없으면 머지 차단).
+AUTO_MERGE_RISK_LEVELS = ("low", "medium", "high")
+DEFAULT_AUTO_MERGE_MAX_RISK = "high"
 
 
 class ConfigError(Exception):
     """harness.config.json이 없거나 형식이 잘못됨."""
+
+
+def _check_effort(label: str, effort) -> None:
+    if effort and effort not in EFFORT_LEVELS:
+        raise ConfigError(f"{label}: 알 수 없는 effort '{effort}' (허용: {EFFORT_LEVELS}, 빈 값은 모델 기본값)")
 
 
 def _check_role(label: str, role: dict):
@@ -29,6 +48,21 @@ def _check_role(label: str, role: dict):
         raise ConfigError(f"{label}: 필수 키 누락 {missing}")
     if role["cli"] not in SUPPORTED_CLIS:
         raise ConfigError(f"{label}: 지원하지 않는 cli '{role['cli']}' (허용: {SUPPORTED_CLIS})")
+    if role["cli"] == "claude":
+        _check_effort(label, role["effort"])
+
+
+def _check_escalation(ladder) -> None:
+    """roles.worker.escalation: 재시도 때 한 칸씩 올릴 {model, effort} 목록."""
+    label = "roles.worker.escalation"
+    if ladder is None:
+        return
+    if not isinstance(ladder, list):
+        raise ConfigError(f"{label}: 목록이어야 한다")
+    for number, step in enumerate(ladder, 1):
+        if not isinstance(step, dict) or not step or set(step) - set(ESCALATION_KEYS):
+            raise ConfigError(f"{label}[{number}]: {ESCALATION_KEYS} 중 하나 이상만 적는다 — {step!r}")
+        _check_effort(f"{label}[{number}]", step.get("effort"))
 
 
 def _validate(data: dict):
@@ -37,6 +71,11 @@ def _validate(data: dict):
         if name not in roles:
             raise ConfigError(f"roles.{name} 누락")
         _check_role(f"roles.{name}", roles[name])
+    worker = roles["worker"]
+    _check_escalation(worker.get("escalation"))
+    mode = worker.get("permission_mode")
+    if mode and mode not in WORKER_PERMISSION_MODES:
+        raise ConfigError(f"roles.worker.permission_mode: 알 수 없는 값 '{mode}' (허용: {WORKER_PERMISSION_MODES})")
 
     reviewers = roles.get("reviewers") or []
     if not reviewers:
@@ -46,6 +85,11 @@ def _validate(data: dict):
         raise ConfigError(f"roles.reviewers의 name은 필수이며 중복 불가: {names}")
     for r in reviewers:
         _check_role(f"roles.reviewers[{r['name']}]", r)
+
+    parallel = data.get("parallel") or {}
+    if "auto_merge_max_risk" in parallel and parallel["auto_merge_max_risk"] not in AUTO_MERGE_RISK_LEVELS:
+        raise ConfigError(f"parallel.auto_merge_max_risk: 알 수 없는 값 '{parallel['auto_merge_max_risk']}' "
+                          f"(허용: {AUTO_MERGE_RISK_LEVELS})")
 
     timeouts = data.get("timeouts_sec", {})
     for key in TIMEOUT_KEYS:
@@ -73,6 +117,34 @@ def selection_age_days(config: dict, today: date) -> Optional[int]:
     return (today - date.fromisoformat(selected_at)).days
 
 
+def auto_merge_max_risk(config: dict) -> str:
+    """--watch가 사람 없이 merge하는 위험도의 상한. 이보다 높은 phase는 리뷰를 통과해도 사람의 결정을 기다린다."""
+    return (config.get("parallel") or {}).get("auto_merge_max_risk", DEFAULT_AUTO_MERGE_MAX_RISK)
+
+
+def _raises(base: dict, rung: dict) -> bool:
+    """사다리의 이 칸이 base보다 실제로 올리는 칸인가: 모델을 바꾸거나 effort가 더 높다.
+    어느 쪽이든 effort 단계를 알 수 없으면(빈 값) 올리는 칸으로 본다."""
+    if rung.get("model"):
+        return True
+    if base.get("effort") not in EFFORT_LEVELS or rung.get("effort") not in EFFORT_LEVELS:
+        return True
+    return EFFORT_LEVELS.index(rung["effort"]) > EFFORT_LEVELS.index(base["effort"])
+
+
+def worker_role(config: dict, level: int = 0, effort: Optional[str] = None) -> dict:
+    """재시도 단계에 맞는 worker 역할. level 0은 첫 시도이고, 1부터 escalation을 한 칸씩 오른다(끝 칸은 되풀이).
+    effort를 주면(step의 effort) 그 값에서 시작하고, 사다리에서는 그보다 올리는 칸만 쓴다. 낮거나 같은 칸으로 가면
+    재시도가 첫 시도보다 약해진다. 결과를 자동으로 확인할 수 있으면(고정 AC) 처음부터 높은 effort로 돌리는 것보다,
+    낮게 돌리고 실패한 것만 올려 다시 돌리는 편이 싸다."""
+    worker = config["roles"]["worker"]
+    base = {**worker, "effort": effort} if effort else worker
+    ladder = [rung for rung in worker.get("escalation") or [] if _raises(base, rung)]
+    if level <= 0 or not ladder:
+        return base
+    return {**base, **ladder[min(level, len(ladder)) - 1]}
+
+
 def claude_args(role: dict) -> list:
     args = []
     if role.get("model"):
@@ -80,6 +152,18 @@ def claude_args(role: dict) -> list:
     if role.get("effort"):
         args += ["--effort", role["effort"]]
     return args
+
+
+def permission_args(role: dict) -> list:
+    """worker의 권한 모드. 기본값 auto는 도구 호출마다 분류기를 거친다."""
+    return ["--permission-mode", role.get("permission_mode") or DEFAULT_WORKER_PERMISSION_MODE]
+
+
+def child_env(extra: Optional[dict] = None) -> dict:
+    """claude·codex를 띄울 때 쓰는 환경. 역할의 effort가 그대로 적용되도록 EFFORT_ENV를 뺀다."""
+    env = {key: value for key, value in os.environ.items() if key != EFFORT_ENV}
+    env.update(extra or {})
+    return env
 
 
 def codex_args(role: dict) -> list:

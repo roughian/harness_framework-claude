@@ -73,6 +73,142 @@ class TestLoadConfig:
         cfg.load_config()
 
 
+class TestAutoMergeRisk:
+    """--watch가 사람 없이 합치는 위험도의 상한(parallel.auto_merge_max_risk). critical은 고를 수 없다."""
+
+    @pytest.mark.parametrize("level", ["low", "medium", "high"])
+    def test_levels_below_critical_are_accepted(self, tmp_path, valid_config, level):
+        valid_config["parallel"]["auto_merge_max_risk"] = level
+        assert cfg.auto_merge_max_risk(cfg.load_config(_write(tmp_path, valid_config))) == level
+
+    @pytest.mark.parametrize("level", ["critical", "all", ""])
+    def test_critical_or_unknown_level_raises(self, tmp_path, valid_config, level):
+        valid_config["parallel"]["auto_merge_max_risk"] = level
+        with pytest.raises(cfg.ConfigError, match="auto_merge_max_risk"):
+            cfg.load_config(_write(tmp_path, valid_config))
+
+    def test_defaults_to_high_when_not_set(self, valid_config):
+        # 지금까지도 리뷰를 통과한 phase는 위험도와 관계없이 바로 합쳐 왔다. push는 high부터 사람이 확인한다.
+        assert cfg.auto_merge_max_risk(valid_config) == "high"
+        assert cfg.auto_merge_max_risk({}) == "high"
+
+
+class TestEffort:
+    """effort는 역할마다 고른다. 오타는 실행 때가 아니라 설정을 읽을 때 잡는다."""
+
+    @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max", ""])
+    def test_claude_role_accepts_documented_levels_and_cli_default(self, tmp_path, valid_config, effort):
+        valid_config["roles"]["worker"]["effort"] = effort
+        cfg.load_config(_write(tmp_path, valid_config))
+
+    @pytest.mark.parametrize("role", ["worker", "reviewer"])
+    def test_claude_role_rejects_unknown_level(self, tmp_path, valid_config, role):
+        target = valid_config["roles"]["worker"] if role == "worker" else valid_config["roles"]["reviewers"][0]
+        target["effort"] = "ultra"
+        with pytest.raises(cfg.ConfigError, match="effort"):
+            cfg.load_config(_write(tmp_path, valid_config))
+
+    def test_codex_effort_is_not_checked_against_claude_levels(self, tmp_path, valid_config):
+        valid_config["roles"]["reviewers"][1]["effort"] = "minimal"
+        cfg.load_config(_write(tmp_path, valid_config))
+
+    def test_repo_does_not_pin_every_claude_role_to_max(self):
+        # max는 높은 단계에서 얻는 것을 재 본 작업에만 쓴다. 기본값은 high 이하로 두고 재시도 때만 올린다.
+        roles = cfg.load_config()["roles"]
+        claude_roles = [roles["worker"]] + [r for r in roles["reviewers"] if r["cli"] == "claude"]
+        assert all(r["effort"] != "max" for r in claude_roles)
+
+
+class TestWorkerEscalation:
+    """재시도 때만 effort(또는 모델)를 올린다. 첫 시도는 기본 역할로 돈다."""
+
+    WORKER = {"cli": "claude", "model": "claude-sonnet-5-5", "effort": "high",
+              "escalation": [{"effort": "xhigh"}, {"model": "claude-opus-5-5", "effort": "high"}]}
+
+    def _config(self, **worker):
+        return {"roles": {"worker": {**self.WORKER, **worker}}}
+
+    def test_first_attempt_uses_the_base_role(self):
+        role = cfg.worker_role(self._config(), 0)
+        assert (role["model"], role["effort"]) == ("claude-sonnet-5-5", "high")
+
+    def test_each_level_takes_one_step_and_keeps_what_it_does_not_name(self):
+        config = self._config()
+        assert (cfg.worker_role(config, 1)["model"], cfg.worker_role(config, 1)["effort"]) == ("claude-sonnet-5-5", "xhigh")
+        assert (cfg.worker_role(config, 2)["model"], cfg.worker_role(config, 2)["effort"]) == ("claude-opus-5-5", "high")
+
+    def test_last_step_repeats_past_the_end(self):
+        assert cfg.worker_role(self._config(), 9)["model"] == "claude-opus-5-5"
+
+    def test_step_effort_replaces_the_base_effort_for_the_first_attempt(self):
+        # 정해진 패턴을 옮기는 step은 낮게, 경계 사례가 많은 step은 높게. 오케스트레이터가 step마다 정한다.
+        role = cfg.worker_role(self._config(), 0, effort="low")
+        assert (role["model"], role["effort"]) == ("claude-sonnet-5-5", "low")
+
+    def test_retry_climbs_only_to_rungs_above_the_effort_it_started_from(self):
+        # 지금보다 낮거나 같은 칸으로 '올리면' 재시도가 첫 시도보다 약해진다.
+        config = {"roles": {"worker": {"cli": "claude", "model": "m", "effort": "medium",
+                                       "escalation": [{"effort": "high"}, {"effort": "xhigh"}]}}}
+        efforts = lambda start: [cfg.worker_role(config, level, effort=start)["effort"] for level in (0, 1, 2)]
+        assert efforts("low") == ["low", "high", "xhigh"]
+        assert efforts("high") == ["high", "xhigh", "xhigh"]
+        assert efforts("max") == ["max", "max", "max"]
+        assert efforts(None) == ["medium", "high", "xhigh"]
+
+    def test_rung_that_changes_the_model_is_kept_whatever_the_effort(self):
+        role = cfg.worker_role(self._config(), 1, effort="max")
+        assert (role["model"], role["effort"]) == ("claude-opus-5-5", "high")
+
+    def test_no_ladder_keeps_the_base_role(self):
+        config = {"roles": {"worker": {"cli": "claude", "model": "m", "effort": "high"}}}
+        assert cfg.worker_role(config, 2)["effort"] == "high"
+
+    @pytest.mark.parametrize("ladder", [
+        {"effort": "xhigh"},           # 목록이 아니다
+        [{}],                          # 바꾸는 것이 없다
+        [{"effort": "ultra"}],         # 없는 단계
+        [{"timeout": 10}],             # model·effort만 바꿀 수 있다
+        ["xhigh"],
+    ])
+    def test_invalid_ladder_raises(self, tmp_path, valid_config, ladder):
+        valid_config["roles"]["worker"]["escalation"] = ladder
+        with pytest.raises(cfg.ConfigError, match="escalation"):
+            cfg.load_config(_write(tmp_path, valid_config))
+
+    def test_valid_ladder_loads(self, tmp_path, valid_config):
+        valid_config["roles"]["worker"]["escalation"] = self.WORKER["escalation"]
+        cfg.load_config(_write(tmp_path, valid_config))
+
+
+class TestWorkerPermissionMode:
+    def test_defaults_to_auto(self):
+        # bypassPermissions는 격리된 컨테이너·VM용이다. 개발자 Mac에서 도는 worker는 호출마다 분류기를 거친다.
+        assert cfg.permission_args({"cli": "claude"}) == ["--permission-mode", "auto"]
+
+    def test_configured_mode_is_used(self):
+        assert cfg.permission_args({"permission_mode": "bypassPermissions"}) == ["--permission-mode", "bypassPermissions"]
+
+    def test_unknown_mode_raises(self, tmp_path, valid_config):
+        valid_config["roles"]["worker"]["permission_mode"] = "plan"
+        with pytest.raises(cfg.ConfigError, match="permission_mode"):
+            cfg.load_config(_write(tmp_path, valid_config))
+
+    def test_repo_worker_does_not_bypass_permissions(self):
+        assert cfg.permission_args(cfg.load_config()["roles"]["worker"]) == ["--permission-mode", "auto"]
+
+
+class TestChildEnv:
+    def test_effort_env_var_is_not_passed_on(self, monkeypatch):
+        # claude는 CLAUDE_CODE_EFFORT_LEVEL을 --effort보다 먼저 본다(실측: env low + --effort high → low).
+        monkeypatch.setenv("CLAUDE_CODE_EFFORT_LEVEL", "max")
+        monkeypatch.setenv("KEEP_ME", "1")
+        env = cfg.child_env()
+        assert "CLAUDE_CODE_EFFORT_LEVEL" not in env and env["KEEP_ME"] == "1"
+
+    def test_extra_values_are_added(self):
+        assert cfg.child_env({"HARNESS_ROLE": "reviewer"})["HARNESS_ROLE"] == "reviewer"
+
+
 class TestCliArgs:
     def test_claude_args(self):
         role = {"cli": "claude", "model": "claude-opus-5-5", "effort": "max"}
@@ -113,14 +249,43 @@ def _frontmatter(path: Path) -> dict:
     )
 
 
-class TestModelsNotPinned:
-    """모델은 오케스트레이터(사용자가 처음 명령한 세션)가 실행 시 artificialanalysis.ai를 보고 고른다."""
+class TestOrchestratorNotPinned:
+    """오케스트레이터의 모델·effort는 사용자가 세션을 열 때 정한다. 프로젝트 설정이 덮지 않는다."""
 
     def test_settings_does_not_pin_orchestrator_model(self):
         settings = json.loads((ROOT / ".claude" / "settings.json").read_text())
         assert "model" not in settings
         assert "effortLevel" not in settings
 
+
+class TestSessionAgentsArePinned:
+    """오케스트레이터 세션은 최상위 모델·최고 effort로 열린다. 세션 안 에이전트는 모델과 effort를 정의 파일에 둔다.
+    없으면 그 세션의 것을 물려받아, 맡긴 일마다 가장 비싼 설정으로 돈다."""
+
+    AGENTS = ROOT / ".claude" / "agents"
+    # 정의 파일의 model은 등급 별칭이다. 버전이 올라가도 그 등급의 최신 모델을 가리킨다.
+    ALIASES = ("haiku", "sonnet", "opus")
+
+    def _model(self, agent: str) -> str:
+        return _frontmatter(self.AGENTS / agent).get("model", "")
+
     @pytest.mark.parametrize("agent", ["implementer.md", "reviewer.md"])
-    def test_agent_does_not_pin_model(self, agent):
-        assert "model" not in _frontmatter(ROOT / ".claude" / "agents" / agent)
+    def test_agent_pins_a_model_tier(self, agent):
+        assert self._model(agent) in self.ALIASES
+
+    @pytest.mark.parametrize("agent", ["implementer.md", "reviewer.md"])
+    def test_agent_pins_an_effort_below_max(self, agent):
+        effort = _frontmatter(self.AGENTS / agent).get("effort")
+        assert effort in cfg.EFFORT_LEVELS and effort != "max"
+
+    def test_reviewer_is_a_different_model_from_the_implementer(self):
+        # 작성자와 리뷰어가 같은 모델이면 같은 약점을 함께 놓친다.
+        assert self._model("implementer.md") != self._model("reviewer.md")
+
+    def test_agents_follow_the_selected_worker_and_reviewer(self):
+        # 모델 선택 기록(harness.config.json)이 바뀌면 여기서 어긋남이 드러난다. 그때 정의 파일의 별칭도 함께 바꾼다.
+        roles = cfg.load_config()["roles"]
+        claude_reviewer = next(r for r in roles["reviewers"] if r["cli"] == "claude")
+        for agent, role in (("implementer.md", roles["worker"]), ("reviewer.md", claude_reviewer)):
+            if role.get("model"):
+                assert self._model(agent) in role["model"], f"{agent}의 model이 {role['model']}과 다른 등급이다"

@@ -2,20 +2,30 @@
   "selection": {
     "source": "https://artificialanalysis.ai/models",
     "selected_at": "2026-10-10",
-    "rationale": "worker Sonnet 5.5 max(56, 141 tok/s, $5.46/task: 상위권 중 최고속), claude reviewer Opus 5.5 max(58 최상위, worker와 다른 모델), codex reviewer GPT-6 Astra max(53 OpenAI 최상위, codex models_cache에 gpt-6-astra 확인)"
+    "rationale": "worker Sonnet 5.5 max(56, 141 tok/s, $5.46/task: 상위권 중 최고속), claude reviewer Opus 5.5 max(58 최상위, worker와 다른 모델), codex reviewer GPT-6 Astra max(53 OpenAI 최상위, codex models_cache에 gpt-6-astra 확인)",
+    "effort_rationale": "claude 역할은 high에서 시작하고 worker는 실패한 재시도만 xhigh→max로 올린다(사람 없이 도는 세션은 high, max는 재 본 이득이 있을 때만: claude.dev which-claude-model-should-you-build-with, spending-your-effort). codex effort는 이 근거의 범위 밖이라 그대로 둔다"
   },
   "roles": {
     "worker": {
       "cli": "claude",
       "model": "claude-sonnet-5-5",
-      "effort": "max"
+      "effort": "high",
+      "escalation": [
+        {
+          "effort": "xhigh"
+        },
+        {
+          "effort": "max"
+        }
+      ],
+      "permission_mode": "auto"
     },
     "reviewers": [
       {
         "name": "claude",
         "cli": "claude",
         "model": "claude-opus-5-5",
-        "effort": "max"
+        "effort": "high"
       },
       {
         "name": "codex",
@@ -26,7 +36,8 @@
     ]
   },
   "parallel": {
-    "max_worktrees": 3
+    "max_worktrees": 3,
+    "auto_merge_max_risk": "high"
   },
   "timeouts_sec": {
     "step": 3600,
@@ -47,7 +58,12 @@
       "migration",
       ".claude/",
       ".githooks/",
-      "scripts/hooks/"
+      "scripts/hooks/",
+      "REVIEW.md",
+      "harness.config.json",
+      "scripts/review",
+      "scripts/execute.py",
+      "scripts/git_review_gate.py"
     ]
   }
 }
