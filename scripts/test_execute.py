@@ -236,6 +236,13 @@ class TestBuildPreamble:
         result = executor._build_preamble("")
         assert "/phases/0-mvp/index.json" in result
 
+    def test_names_the_finish_line_and_the_time_limit(self, executor):
+        # 끝내는 기준이 없으면 세션이 제한 시간까지 다듬다가 끊긴다(실측: step의 44%가 60분 제한에 걸렸다).
+        executor._config["timeouts_sec"]["step"] = 1800
+        result = executor._build_preamble("")
+        assert "## 끝내는 기준" in result and "30분" in result
+        assert result.index("## 작업 규칙") < result.index("## 끝내는 기준")
+
 
 # ---------------------------------------------------------------------------
 # _update_top_index
@@ -416,7 +423,7 @@ class TestInvokeClaude:
         cmd = mock_run.call_args[0][0]
         assert cmd[0] == "claude"
         assert "-p" in cmd
-        assert "--dangerously-skip-permissions" in cmd
+        assert "--permission-mode" in cmd and "--dangerously-skip-permissions" not in cmd
         assert "--output-format" in cmd
         assert "PREAMBLE" in cmd[-1]
         assert "UI를 구현하세요" in cmd[-1]
@@ -651,6 +658,75 @@ class TestReviewPhase:
                 executor._review_phase()
         assert exc_info.value.code == 2
 
+    def test_review_cost_is_summed_over_rounds(self, executor, git_log):
+        # 첫 리뷰와 검증 리뷰의 비용을 합쳐 남긴다(claude 리뷰어만 비용을 알려 준다).
+        executor._run_claude = MagicMock(return_value=subprocess.CompletedProcess("claude", 0, "{}", ""))
+        first = {**_merged(blocking=1), "usage": {"claude": {"cost_usd": 1.0, "turns": 9, "duration_sec": 60}}}
+        again = {**_merged(), "usage": {"claude": {"cost_usd": 0.5, "turns": 4, "duration_sec": 30}}}
+        with patch.object(ex.review, "run_review", side_effect=[first, again]):
+            executor._review_phase()
+        assert json.loads(executor._index_file.read_text())["review"]["cost_usd"] == 1.5
+
+    @staticmethod
+    def _stored_review(executor, blocking, cost):
+        """앞 실행의 리뷰 게이트가 남긴 기록: 결과(review)와, 리뷰가 돌 때마다 바로 쓰는 누적 비용."""
+        index = json.loads(executor._index_file.read_text())
+        index["review"] = {"risk_score": 10, "risk_level": "low", "blocking": blocking, "rounds": 2, "cost_usd": cost}
+        index["review_cost_usd"] = cost
+        executor._index_file.write_text(json.dumps(index))
+
+    @staticmethod
+    def _costing(result, cost):
+        return {**result, "usage": {"claude": {"cost_usd": cost, "turns": 3, "duration_sec": 20}}}
+
+    def test_cost_of_a_run_that_ends_mid_gate_is_kept_and_an_older_review_is_not_added(self, executor, git_log):
+        # 리뷰 게이트는 도중에 phase를 막고 끝날 수 있다(검증 리뷰어 전원 실패). 비용을 끝에서만 쓰면 그 실행의 비용이
+        # 빠지고, 재개할 때는 그 전에 통과했던 다른 리뷰의 옛 비용에서 이어 세게 된다.
+        executor._run_claude = MagicMock(return_value=subprocess.CompletedProcess("claude", 0, "{}", ""))
+        self._stored_review(executor, blocking=0, cost=3.0)   # 예전에 통과로 끝난 리뷰
+        blocked = self._costing(_merged(blocking=1), 1.0)
+        with patch.object(ex.review, "run_review", side_effect=[blocked, ex.review.ReviewError("all failed")]), \
+             pytest.raises(SystemExit):
+            executor._review_phase()   # 처음부터 다시 한 리뷰가 막히고, 검증 리뷰에서 리뷰어가 모두 실패
+        assert json.loads(executor._index_file.read_text())["review_cost_usd"] == 1.0
+
+        (executor._phase_dir / "review.json").write_text(json.dumps(blocked))   # 실제 run_review가 남기는 결과
+        with patch.object(ex.review, "run_review", return_value=self._costing(_merged(), 0.25)):
+            executor._review_phase()   # 재개: 남은 지적만 검증
+        assert json.loads(executor._index_file.read_text())["review"]["cost_usd"] == 1.25
+
+    def test_cost_is_kept_when_the_fix_session_blocks_the_phase(self, executor, git_log):
+        # 수정 세션이 사용량 한도로 돌지 못하면 _fix_review_findings가 phase를 막고 끝난다.
+        with patch.object(ex.review, "run_review", return_value=self._costing(_merged(blocking=1), 1.0)), \
+             patch.object(executor, "_fix_review_findings", side_effect=SystemExit(2)), pytest.raises(SystemExit):
+            executor._review_phase()
+        assert json.loads(executor._index_file.read_text())["review_cost_usd"] == 1.0
+
+    def test_review_without_cost_leaves_no_cost_record(self, executor, git_log):
+        # 비용을 알려 주지 않는 리뷰어(codex)만 돌았으면 0을 적지 않는다. 예전 리뷰의 누적값도 남기지 않는다.
+        self._stored_review(executor, blocking=0, cost=3.0)
+        with patch.object(ex.review, "run_review", return_value=_merged()):
+            executor._review_phase()
+        index = json.loads(executor._index_file.read_text())
+        assert "review_cost_usd" not in index and "cost_usd" not in index["review"]
+
+    def test_resumed_review_keeps_the_cost_already_spent(self, executor, git_log):
+        # 차단 뒤 재실행은 남은 지적만 검증한다. 비용을 0부터 다시 세면 앞 실행의 리뷰 비용이 기록에서 사라진다.
+        (executor._phase_dir / "review.json").write_text(json.dumps(_merged(blocking=1)))
+        self._stored_review(executor, blocking=1, cost=3.0)
+        again = {**_merged(), "usage": {"claude": {"cost_usd": 0.25, "turns": 3, "duration_sec": 20}}}
+        with patch.object(ex.review, "run_review", return_value=again):
+            executor._review_phase()
+        assert json.loads(executor._index_file.read_text())["review"]["cost_usd"] == 3.25
+
+    def test_review_started_over_does_not_carry_an_old_cost(self, executor, git_log):
+        # 지난 리뷰가 통과로 끝났으면 이번 리뷰는 처음부터 다시 하는 것이다. 지난 비용을 얹지 않는다.
+        self._stored_review(executor, blocking=0, cost=3.0)
+        fresh = {**_merged(), "usage": {"claude": {"cost_usd": 0.25, "turns": 3, "duration_sec": 20}}}
+        with patch.object(ex.review, "run_review", return_value=fresh):
+            executor._review_phase()
+        assert json.loads(executor._index_file.read_text())["review"]["cost_usd"] == 0.25
+
 
 class TestProgress:
     def test_completed_entry_lists_steps_and_commit_range(self, executor, git_log, tmp_project):
@@ -666,6 +742,13 @@ class TestProgress:
         executor._index_file.write_text(json.dumps(index))
         executor._record_progress("completed")
         assert "risk low 12" in (tmp_project / "docs" / "PROGRESS.md").read_text()
+
+    def test_includes_review_cost(self, executor, git_log, tmp_project):
+        index = json.loads(executor._index_file.read_text())
+        index["review"] = {"risk_score": 12, "risk_level": "low", "blocking": 0, "rounds": 1, "cost_usd": 1.5}
+        executor._index_file.write_text(json.dumps(index))
+        executor._record_progress("completed")
+        assert "- 리뷰 사용량: 약 $1.50" in (tmp_project / "docs" / "PROGRESS.md").read_text()
 
     def test_appends_not_overwrites(self, executor, git_log, tmp_project):
         executor._record_progress("blocked", "API key")
@@ -778,6 +861,314 @@ class TestHeaderModelSelection:
         self._config(executor, "")
         executor._print_header()
         assert "WARN" in capsys.readouterr().out
+
+    def test_prints_effort_permission_mode_and_retry_ladder(self, executor, capsys):
+        self._config(executor, "2026-10-10", worker_model="claude-sonnet-5-5")
+        executor._config["roles"]["worker"].update(effort="high", escalation=[{"effort": "xhigh"}])
+        with patch.object(ex, "_today", return_value=ex.date(2026, 10, 11)):
+            executor._print_header()
+        out = capsys.readouterr().out
+        assert "worker: claude-sonnet-5-5 (high)" in out
+        assert "권한 auto" in out and "claude-sonnet-5-5 (xhigh)" in out
+
+
+# ---------------------------------------------------------------------------
+# worker 세션을 띄우는 방식: 권한 모드, MCP, 표준 입력, 환경
+# ---------------------------------------------------------------------------
+
+class TestWorkerLaunch:
+    def _launch(self, executor, **worker):
+        executor._config["roles"]["worker"] = {"cli": "claude", "model": "m", "effort": "high", **worker}
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="{}", stderr="")) as run:
+            executor._invoke_claude({"step": 2, "name": "ui"}, "preamble")
+        return run.call_args[0][0], run.call_args[1]
+
+    def test_permission_mode_defaults_to_auto(self, executor):
+        # bypassPermissions는 격리된 컨테이너·VM용이다. 개발자 Mac에서 도는 worker는 호출마다 분류기를 거친다.
+        cmd, _ = self._launch(executor)
+        assert cmd[cmd.index("--permission-mode") + 1] == "auto"
+
+    def test_permission_mode_from_config(self, executor):
+        cmd, _ = self._launch(executor, permission_mode="bypassPermissions")
+        assert cmd[cmd.index("--permission-mode") + 1] == "bypassPermissions"
+
+    def test_personal_mcp_servers_are_left_out(self, executor):
+        # 사람 없이 도는 worker에 사용자의 개인 MCP(브라우저 조작, 문헌 관리 등)를 붙이지 않는다.
+        cmd, _ = self._launch(executor)
+        assert "--strict-mcp-config" in cmd and "--mcp-config" not in cmd
+
+    def test_project_mcp_servers_are_kept(self, executor, tmp_project):
+        (tmp_project / ".mcp.json").write_text('{"mcpServers": {}}')
+        cmd, _ = self._launch(executor)
+        assert cmd[cmd.index("--mcp-config") + 1] == str(tmp_project / ".mcp.json")
+
+    def test_prompt_is_not_read_as_an_option_value(self, executor, tmp_project):
+        # --mcp-config처럼 값을 여러 개 받는 옵션 바로 뒤에 프롬프트를 두면 그 옵션의 값으로 읽힌다.
+        (tmp_project / ".mcp.json").write_text('{"mcpServers": {}}')
+        cmd, _ = self._launch(executor)
+        assert cmd[-3:-1] == ["--output-format", "json"] and "preamble" in cmd[-1]
+
+    def test_stdin_is_closed(self, executor):
+        # 물려받은 stdin이 터미널이 아니면 claude -p가 입력을 3초 기다리고, 들어온 내용을 프롬프트에 붙인다.
+        _, kwargs = self._launch(executor)
+        assert kwargs["stdin"] == subprocess.DEVNULL
+
+    def test_effort_env_var_does_not_override_the_role(self, executor, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_EFFORT_LEVEL", "max")
+        _, kwargs = self._launch(executor)
+        assert "CLAUDE_CODE_EFFORT_LEVEL" not in kwargs["env"]
+
+
+# ---------------------------------------------------------------------------
+# 재시도 사다리: 실패한 재시도만 effort(또는 모델)를 올린다
+# ---------------------------------------------------------------------------
+
+class TestEscalation:
+    LADDER = {"cli": "claude", "model": "m", "effort": "high", "escalation": [{"effort": "xhigh"}, {"effort": "max"}]}
+    OK = MagicMock(returncode=0, stdout="{}", stderr="")
+
+    @staticmethod
+    def _effort(call):
+        cmd = call.args[0]
+        return cmd[cmd.index("--effort") + 1]
+
+    def _efforts(self, executor, claude_results):
+        """AC가 계속 실패하는 step을 끝까지 돌리고, 시도마다 worker가 받은 effort를 돌려준다."""
+        executor._config["roles"]["worker"] = dict(self.LADDER)
+        executor._run_git = _git()
+        with patch("subprocess.run", side_effect=claude_results) as run, _ac_run(1, "FAILED test_ui"), \
+             patch.object(executor, "_record_progress"), pytest.raises(SystemExit):
+            executor._execute_single_step(AC_STEP)
+        return [self._effort(call) for call in run.call_args_list]
+
+    def test_failed_attempts_climb_the_ladder(self, executor):
+        assert self._efforts(executor, [self.OK] * 3) == ["high", "xhigh", "max"]
+
+    def test_timed_out_attempt_stays_on_its_level(self, executor):
+        # 시간이 모자랐던 시도를 더 오래 생각하는 단계로 올리면 또 시간 초과로 끝난다.
+        results = [subprocess.TimeoutExpired("claude", 1), self.OK, self.OK]
+        assert self._efforts(executor, results) == ["high", "high", "xhigh"]
+
+    def test_sessions_after_the_step_are_back_on_the_base_role(self, executor):
+        # 리뷰 수정 세션까지 마지막 재시도의 단계로 돌지 않게 한다.
+        self._efforts(executor, [self.OK] * 3)
+        with patch("subprocess.run", return_value=self.OK) as run:
+            executor._run_claude("fix prompt")
+        assert self._effort(run.call_args) == "high"
+
+    def test_retry_tag_names_the_raised_role(self, executor):
+        tags = []
+
+        @ex.contextlib.contextmanager
+        def indicator(label):
+            tags.append(label)
+            yield ex.types.SimpleNamespace(elapsed=0.0)
+
+        with patch.object(ex, "progress_indicator", indicator):
+            self._efforts(executor, [self.OK] * 3)
+        assert "xhigh" not in tags[0] and "m (xhigh)" in tags[1] and "m (max)" in tags[2]
+
+
+# ---------------------------------------------------------------------------
+# 사용량 기록: effort·모델을 바꿨을 때 무엇이 달라졌는지 재려고 시도마다 비용·턴·시간을 남긴다
+# ---------------------------------------------------------------------------
+
+def _claude_result(cost, turns, duration_ms):
+    return _out(0, json.dumps({"total_cost_usd": cost, "num_turns": turns, "duration_ms": duration_ms}))
+
+
+def _step(phase_dir, number=2):
+    return json.loads((phase_dir / "index.json").read_text())["steps"][number]
+
+
+class TestUsage:
+    def test_usage_is_summed_over_attempts(self, executor, phase_dir):
+        executor._record_usage(2, _claude_result(0.5, 10, 60000), {"model": "m", "effort": "high"})
+        executor._record_usage(2, _claude_result(0.25, 5, 30500), {"model": "m", "effort": "xhigh"})
+        assert _step(phase_dir)["usage"] == {
+            "attempts": 2, "cost_usd": 0.75, "turns": 15, "duration_sec": 90, "model": "m", "effort": "xhigh"}
+
+    def test_attempt_without_a_result_is_still_counted(self, executor, phase_dir):
+        executor._record_usage(2, _out(-1, stderr="timeout after 3600s"), {"model": "m", "effort": "high"})
+        usage = _step(phase_dir)["usage"]
+        assert (usage["attempts"], usage["cost_usd"], usage["turns"]) == (1, 0, 0)
+
+    def test_attempt_cut_off_by_the_time_limit_keeps_the_time_it_ran(self, executor, phase_dir):
+        # 시간 초과로 끊긴 실행은 claude 결과가 없다. 0초로 적히면 제한 시간을 다 쓴 step이 가장 빨리 끝난 것처럼 보인다.
+        timeout = subprocess.TimeoutExpired("claude", 3600)
+        with patch.object(ex.subprocess, "run", side_effect=timeout), \
+             patch.object(ex, "_clock", side_effect=[100.0, 3700.0]):
+            executor._invoke_claude({"step": 2, "name": "ui"}, "p")
+        usage = _step(phase_dir)["usage"]
+        assert (usage["attempts"], usage["duration_sec"]) == (1, 3600)
+
+    def test_time_reported_by_claude_is_used_when_there_is_one(self, executor, phase_dir):
+        done = subprocess.CompletedProcess("claude", 0, _claude_result(0.5, 10, 60000)["stdout"], "")
+        with patch.object(ex.subprocess, "run", return_value=done), \
+             patch.object(ex, "_clock", side_effect=[100.0, 190.0]):
+            executor._invoke_claude({"step": 2, "name": "ui"}, "p")
+        assert _step(phase_dir)["usage"]["duration_sec"] == 60
+
+    def test_every_run_of_a_step_is_recorded_once(self, executor, phase_dir):
+        executor._run_git = _git()
+
+        def run(prompt):
+            _set_status(phase_dir, status="completed", summary="done")
+            return subprocess.CompletedProcess("claude", 0, _claude_result(0.5, 10, 60000)["stdout"], "")
+
+        with patch.object(executor, "_run_claude", side_effect=run), patch.object(executor, "_record_progress"):
+            assert executor._execute_single_step({"step": 2, "name": "ui"}) is True
+        step = _step(phase_dir)
+        assert step["status"] == "completed"
+        assert (step["usage"]["attempts"], step["usage"]["turns"], step["usage"]["cost_usd"]) == (1, 10, 0.5)
+
+    def test_run_cut_short_by_a_usage_limit_is_counted_too(self, executor, phase_dir):
+        # 한도에 걸리기 전에 쓴 비용·턴도 그 step에 든 것이다. 기다렸다가 다시 돌린 마지막 결과만 세면
+        # 한도를 넘나든 step이 실제보다 싸 보여, effort·모델을 비교하는 자료가 틀어진다.
+        limited = json.dumps({"is_error": True, "api_error_status": 429, "total_cost_usd": 2.0, "num_turns": 20,
+                              "duration_ms": 90000})
+        runs = [subprocess.CompletedProcess("claude", 1, limited, ""),
+                subprocess.CompletedProcess("claude", 0, _claude_result(0.5, 5, 30000)["stdout"], "")]
+        with patch.object(executor, "_run_claude", side_effect=runs), patch.object(ex.time, "sleep"):
+            executor._invoke_until_unlimited({"step": 2, "name": "ui"}, "p")
+        usage = _step(phase_dir)["usage"]
+        assert (usage["attempts"], usage["cost_usd"], usage["turns"], usage["duration_sec"]) == (2, 2.5, 25, 120)
+
+    def test_progress_entry_totals_worker_usage(self, executor, git_log, tmp_project):
+        index = json.loads(executor._index_file.read_text())
+        index["steps"][0]["usage"] = {"attempts": 1, "cost_usd": 0.5, "turns": 10, "duration_sec": 60}
+        index["steps"][1]["usage"] = {"attempts": 2, "cost_usd": 1.25, "turns": 30, "duration_sec": 600}
+        executor._index_file.write_text(json.dumps(index))
+        executor._record_progress("completed")
+        assert "- worker 사용량: 3회 실행, 40턴, 약 $1.75" in (tmp_project / "docs" / "PROGRESS.md").read_text()
+
+    def test_progress_entry_has_no_usage_line_without_records(self, executor, git_log, tmp_project):
+        executor._record_progress("completed")
+        assert "사용량" not in (tmp_project / "docs" / "PROGRESS.md").read_text()
+
+
+class TestLimitWaitRecord:
+    """사용량 한도에서 기다린 시간을 남긴다. 동시에 돌리는 phase 수를 올릴지 내릴지는 이 숫자로 정한다.
+    기다린 시간이 쌓이면 더 많이 함께 돌려도 한도에 먼저 닿을 뿐이다."""
+
+    def test_wait_is_added_to_the_step_and_the_phase(self, executor, phase_dir):
+        with patch.object(executor, "_invoke_claude", side_effect=[LIMITED, LIMITED, _out(0, "{}")]), \
+             patch.object(ex.time, "sleep"):
+            executor._invoke_until_unlimited({"step": 2, "name": "ui"}, "p")
+        assert _step(phase_dir)["usage"]["limit_wait_sec"] == 900
+        assert json.loads((phase_dir / "index.json").read_text())["limit_wait_sec"] == 900
+
+    def test_counting_the_next_run_keeps_the_wait(self, executor, phase_dir):
+        executor._note_limit_wait(300, 2)
+        executor._record_usage(2, _claude_result(0.5, 10, 60000), {"model": "m", "effort": "high"})
+        usage = _step(phase_dir)["usage"]
+        assert (usage["limit_wait_sec"], usage["attempts"]) == (300, 1)
+
+    def test_review_fix_wait_counts_toward_the_phase(self, executor, phase_dir):
+        limited = subprocess.CompletedProcess("claude", 1, "", "Claude AI usage limit reached|1760000000")
+        ok = subprocess.CompletedProcess("claude", 0, "{}", "")
+        executor._run_git = MagicMock(return_value=subprocess.CompletedProcess("git", 0, "", ""))
+        with patch.object(executor, "_run_claude", side_effect=[limited, ok]), patch.object(ex.time, "sleep"), \
+             patch.object(ex.review, "build_fix_prompt", return_value="fix"):
+            executor._fix_review_findings({})
+        index = json.loads((phase_dir / "index.json").read_text())
+        assert index["limit_wait_sec"] == 300 and all("usage" not in step for step in index["steps"])
+
+    def test_progress_entry_shows_time_lost_to_usage_limits(self, executor, git_log, tmp_project):
+        index = json.loads(executor._index_file.read_text())
+        index["limit_wait_sec"] = 2700
+        executor._index_file.write_text(json.dumps(index))
+        executor._record_progress("completed")
+        assert "- 사용량 한도 대기: 45분" in (tmp_project / "docs" / "PROGRESS.md").read_text()
+
+
+class TestStepEffort:
+    """step마다 effort를 달리할 수 있다(index.json의 steps[].effort). 적지 않으면 roles.worker.effort다."""
+
+    def test_step_effort_starts_the_step_and_the_ladder_continues_above_it(self, executor):
+        executor._config["roles"]["worker"] = dict(TestEscalation.LADDER)   # m/high, 사다리 xhigh → max
+        executor._run_git = _git()
+        step = {**AC_STEP, "effort": "medium"}
+        with patch("subprocess.run", side_effect=[TestEscalation.OK] * 3) as run, _ac_run(1, "FAILED test_ui"), \
+             patch.object(executor, "_record_progress"), pytest.raises(SystemExit):
+            executor._execute_single_step(step)
+        assert [TestEscalation._effort(call) for call in run.call_args_list] == ["medium", "xhigh", "max"]
+        assert _step(executor._phase_dir)["usage"]["effort"] == "max"
+
+    def test_unknown_step_effort_blocks_before_running_the_worker(self, executor, phase_dir):
+        executor._run_git = _git()
+        with patch.object(executor, "_invoke_until_unlimited") as invoke, \
+             patch.object(executor, "_record_progress"), pytest.raises(SystemExit) as exc:
+            executor._execute_single_step({"step": 2, "name": "ui", "effort": "ultra"})
+        assert exc.value.code == 2 and not invoke.called
+        assert "effort" in _step(phase_dir)["blocked_reason"]
+
+
+class TestTimeoutRetry:
+    """시간 초과로 끊긴 시도 뒤의 재시도는 처음부터 다시 하지 않고 남은 일을 이어서 한다."""
+
+    @staticmethod
+    def _retry_sections(executor, outputs, step):
+        seen = []
+
+        def invoke(step, preamble):
+            seen.append(preamble.split("## 작업 규칙")[0])   # 이전 시도의 실패를 알리는 부분
+            return outputs[len(seen) - 1]
+
+        with patch.object(executor, "_invoke_until_unlimited", side_effect=invoke), \
+             patch.object(executor, "_record_progress"), pytest.raises(SystemExit):
+            executor._execute_single_step(step)
+        return seen
+
+    def test_retry_after_a_timeout_is_told_to_continue_from_what_is_left(self, executor):
+        # 예전에는 재시도가 "Step did not update status"만 받아, 앞 시도가 끊긴 줄도 남긴 변경이 있는 줄도 몰랐다.
+        executor._run_git = _git()
+        outputs = [_out(-1, stderr="timeout after 3600s"), _out(0, "{}"), _out(0, "{}")]
+        seen = self._retry_sections(executor, outputs, {"step": 2, "name": "ui"})
+        assert "끊겼다" in seen[1] and "git status" in seen[1] and "처음부터 다시 하지 말고" in seen[1]
+        assert "끊겼다" not in seen[2]   # 그다음 실패는 시간 초과가 아니다
+
+    def test_final_timeout_error_is_written_for_the_person_who_reads_it(self, executor, phase_dir):
+        # 마지막 시도 뒤에는 이어받을 worker가 없다. error_message를 읽는 것은 사람이고, 그때 변경은 이미 커밋되어 있다.
+        executor._run_git = _git()
+        outputs = [_out(-1, stderr="timeout after 3600s")] * 3
+        with _ac_run(1, "FAILED test_ui"):
+            self._retry_sections(executor, outputs, AC_STEP)
+        message = _step(phase_dir)["error_message"]
+        assert "제한 시간 60분" in message and "끊겼다" in message and "커밋" in message
+        assert "FAILED test_ui" in message   # 무엇이 안 됐는지는 남긴다
+        assert "처음부터 다시 하지 말고" not in message and "작업 트리에 있다" not in message
+
+    def test_timeout_note_keeps_the_ac_failure_output(self, executor):
+        executor._run_git = _git()
+        outputs = [_out(-1, stderr="timeout after 3600s"), _out(0, "{}"), _out(0, "{}")]
+        with _ac_run(1, "FAILED test_ui"):
+            seen = self._retry_sections(executor, outputs, AC_STEP)
+        assert "끊겼다" in seen[1] and "FAILED test_ui" in seen[1]
+
+
+class TestPermissionDenials:
+    """권한 모드가 도구 호출을 막았으면 다음 시도와 사람에게 알린다. 조용히 같은 호출을 되풀이하다 끝나지 않게 한다."""
+
+    def test_denied_tool_calls_are_fed_to_the_next_attempt_and_the_final_error(self, executor, phase_dir):
+        executor._run_git = _git()
+        denied = _out(0, json.dumps({"permission_denials": [{"tool_name": "Bash"}, {"tool_name": "Edit"},
+                                                             {"tool_name": "Bash"}]}))
+        seen = []
+
+        def invoke(step, preamble):
+            seen.append(preamble)
+            return denied
+
+        with patch.object(executor, "_invoke_until_unlimited", side_effect=invoke), \
+             patch.object(executor, "_record_progress"), pytest.raises(SystemExit):
+            executor._execute_single_step({"step": 2, "name": "ui"})
+        assert "거부된 도구 호출 3건(Bash, Edit)" in seen[1] and "permission_mode" in seen[1]
+        assert "permission_mode" in _step(phase_dir)["error_message"]
+
+    def test_no_hint_without_denials(self):
+        assert ex.StepExecutor._denial_hint(_out(0, "{}")) == ""
+        assert ex.StepExecutor._denial_hint(_out(-1, stderr="timeout after 3600s")) == ""
 
 
 # ---------------------------------------------------------------------------

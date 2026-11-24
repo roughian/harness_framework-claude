@@ -27,6 +27,7 @@ import review
 
 ROOT = Path(__file__).resolve().parent.parent
 SELECTION_MAX_AGE_DAYS = 7
+SECONDS_PER_MINUTE = 60
 LIMIT_PATTERN = re.compile(
     r"usage limit|limit reached|rate.?limit|\b429\b|(?:hit|reached) your(?: [\w'-]+){0,3} limit|out of (?:[\w-]+ )?usage", re.IGNORECASE
 )
@@ -37,19 +38,28 @@ LIMIT_STATUS_CODES = (429, 529)
 LIMIT_API_ERRORS = ("usage_limit_reached", "rate_limit", "overloaded")
 
 
+def result_json(output: dict) -> dict:
+    """`claude -p --output-format json`이 stdout에 낸 결과 객체. 없거나 JSON 객체가 아니면 빈 dict."""
+    try:
+        data = json.loads(output.get("stdout") or "")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def is_usage_limited(output: dict) -> bool:
     """worker가 사용량 한도로 멈췄는지. 성공한 응답 본문에 같은 단어가 있는 것은 무시한다."""
     text = output.get("stdout") or ""
-    try:
-        data = json.loads(text)
-        data = data if isinstance(data, dict) else {}
-    except ValueError:
-        data = {}
+    data = result_json(output)
     if output["exitCode"] == 0 and not data.get("is_error"):
         return False
     if data.get("api_error_status") in LIMIT_STATUS_CODES or data.get("api_error") in LIMIT_API_ERRORS:
         return True
     return bool(LIMIT_PATTERN.search(text + (output.get("stderr") or "")))
+
+
+def _clock() -> float:
+    return time.monotonic()
 
 
 def _today() -> date:
@@ -102,7 +112,19 @@ class StepExecutor:
     LIMIT_WAIT_TOTAL_DEFAULT_SEC = 21600
     SETTLED_STATUSES = ("completed", "blocked", "error")
     AC_OUTPUT_TAIL_CHARS = 2000
+    MS_PER_SEC = 1000
+    COST_DECIMALS = 4
+    # 리뷰 게이트가 도는 동안의 누적 리뷰 비용을 두는 index.json 키(_save_review_cost).
+    REVIEW_COST_KEY = "review_cost_usd"
+    # 이 phase가 사용량 한도에서 기다린 시간(초)을 두는 키. index.json(phase 합계)과 steps[].usage(step별)에 쓴다.
+    LIMIT_WAIT_KEY = "limit_wait_sec"
     TZ = timezone(timedelta(hours=9))
+    # worker가 status를 바꾸지 않고 끝났을 때의 기본 에러 문구.
+    NO_STATUS_MESSAGE = "Step did not update status"
+    # 지금 도는 worker 세션의 재시도 단계와 step이 정한 effort(cfg.worker_role). step 재시도 동안만 정해지고
+    # 그 밖의 세션(리뷰 수정)은 기본 역할로 돈다.
+    _worker_level = 0
+    _worker_effort = None
 
     def __init__(self, phase_dir_name: str, *, auto_push: bool = False, review_enabled: bool = True):
         self._root = str(ROOT)
@@ -259,6 +281,7 @@ class StepExecutor:
         commit_example = self.FEAT_MSG.format(
             phase=self._phase_name, num="N", name="<step-name>"
         )
+        minutes = self._config["timeouts_sec"]["step"] // SECONDS_PER_MINUTE
         retry_section = ""
         if prev_error:
             retry_section = (
@@ -280,21 +303,104 @@ class StepExecutor:
             f"6. 재시도 끝에 고친 실수가 있으면 원인→규칙 한 줄을 docs/LESSONS.md에 추가하라 "
             f"(형식: `- [YYYY-MM-DD] 규칙. 원인: … (출처: {self._phase_name}/step N) [키: 관련 경로나 단어, …]`).\n"
             f"7. 모든 변경사항을 커밋하라:\n"
-            f"   {commit_example}\n\n---\n\n"
+            f"   {commit_example}\n\n"
+            f"## 끝내는 기준\n\n"
+            f"AC가 통과하면 그 자리에서 status를 기록하고 커밋한 뒤 끝내라. 그 뒤에 범위 밖 개선, 추가 리팩터링, "
+            f"같은 검증의 되풀이로 시간을 쓰지 마라. 이 세션의 제한 시간은 {minutes}분이다. 넘기면 끊기고, "
+            f"다음 시도가 남은 일을 이어받는다.\n\n---\n\n"
         )
 
     # --- Claude 호출 ---
 
+    @staticmethod
+    def _role_label(role: dict) -> str:
+        return f"{role.get('model') or 'CLI 기본'} ({role.get('effort') or '기본 effort'})"
+
+    @contextlib.contextmanager
+    def _worker_at(self, level: int, effort: Optional[str] = None):
+        """이 블록 안에서 띄우는 worker 세션만 재시도 단계 level, step이 정한 effort로 돈다."""
+        self._worker_level, self._worker_effort = level, effort
+        try:
+            yield
+        finally:
+            self._worker_level, self._worker_effort = 0, None
+
+    def _current_role(self) -> dict:
+        return cfg.worker_role(self._config, self._worker_level, self._worker_effort)
+
+    def _worker_command(self, role: dict, prompt: str) -> list:
+        """worker 세션 명령. 사용자의 개인 MCP 서버는 붙이지 않고 프로젝트의 .mcp.json만 쓴다.
+        프롬프트는 값이 하나인 옵션(--output-format) 뒤에 둔다. 값을 여러 개 받는 옵션(--mcp-config 등) 바로 뒤에 두면
+        그 옵션의 값으로 읽힌다."""
+        cmd = ["claude", "-p", *cfg.permission_args(role), *cfg.claude_args(role), "--strict-mcp-config"]
+        project_mcp = Path(self._root) / ".mcp.json"
+        if project_mcp.exists():
+            cmd += ["--mcp-config", str(project_mcp)]
+        return cmd + ["--output-format", "json", prompt]
+
     def _run_claude(self, prompt: str) -> subprocess.CompletedProcess:
         """worker 역할 모델로 claude를 실행한다. 타임아웃은 예외 대신 실패 결과로 돌려준다."""
-        worker = self._config["roles"]["worker"]
         timeout = self._config["timeouts_sec"]["step"]
-        cmd = ["claude", "-p", "--dangerously-skip-permissions", *cfg.claude_args(worker),
-               "--output-format", "json", prompt]
+        cmd = self._worker_command(self._current_role(), prompt)
         try:
-            return subprocess.run(cmd, cwd=self._root, capture_output=True, text=True, timeout=timeout)
+            # stdin을 닫는다. 물려받은 stdin이 터미널이 아니면 claude -p가 입력을 기다리고, 들어온 내용을 프롬프트에 붙인다.
+            return subprocess.run(cmd, cwd=self._root, capture_output=True, text=True, timeout=timeout,
+                                  stdin=subprocess.DEVNULL, env=cfg.child_env())
         except subprocess.TimeoutExpired:
             return subprocess.CompletedProcess(cmd, self.TIMEOUT_EXIT_CODE, "", f"timeout after {timeout}s")
+
+    # --- 사용량·권한 거부 ---
+
+    def _record_usage(self, step_num: int, output: dict, role: dict):
+        """worker를 한 번 띄울 때마다 claude 결과의 비용·턴·시간을 step에 더한다(attempts는 띄운 횟수).
+        effort·모델을 바꿨을 때 무엇이 달라졌는지 재는 근거다. 비용은 claude가 목록가로 계산한 추정값이다.
+        결과 없이 끝난 실행(시간 초과)도 횟수에 넣고, 시간은 직접 잰 값(elapsed_sec)을 쓴다. 0초로 두면
+        제한 시간을 다 쓴 step이 가장 빨리 끝난 것처럼 보인다."""
+        data = result_json(output)
+        steps = self._read_json(self._index_file)["steps"]
+        before = next(s for s in steps if s["step"] == step_num).get("usage", {})
+        self._set_step(step_num, usage={
+            **before,
+            "attempts": before.get("attempts", 0) + 1,
+            "cost_usd": round(before.get("cost_usd", 0) + (data.get("total_cost_usd") or 0), self.COST_DECIMALS),
+            "turns": before.get("turns", 0) + (data.get("num_turns") or 0),
+            "duration_sec": before.get("duration_sec", 0) + ((data.get("duration_ms") or 0) // self.MS_PER_SEC
+                                                             or output.get("elapsed_sec", 0)),
+            "model": role.get("model") or "",
+            "effort": role.get("effort") or "",
+        })
+
+    @staticmethod
+    def _usage_note(usage: dict) -> str:
+        return f" · ${usage['cost_usd']:.2f} · {usage['turns']}턴" if usage.get("turns") else ""
+
+    def _with_detail(self, note: str, err_msg: str) -> str:
+        """시간 초과 안내 뒤에 무엇이 안 됐는지(AC 실패 출력 등)를 붙인다. 기본 문구뿐이면 붙일 것이 없다."""
+        return note if err_msg == self.NO_STATUS_MESSAGE else f"{note}\n{err_msg}"
+
+    def _timeout_note(self, err_msg: str) -> str:
+        """시간 초과로 끊긴 시도 뒤에 다음 시도(worker)가 받을 글. 끊긴 줄도, 남은 변경이 있는 줄도 모르면 처음부터 다시 한다."""
+        minutes = self._config["timeouts_sec"]["step"] // SECONDS_PER_MINUTE
+        return self._with_detail(
+            f"직전 시도는 제한 시간 {minutes}분을 넘겨 끊겼다. 그 시도가 남긴 변경이 작업 트리에 있다. "
+            "처음부터 다시 하지 말고 `git status`와 `git diff`로 어디까지 됐는지 확인한 뒤 남은 일만 끝내라.", err_msg)
+
+    def _timeout_fact(self, err_msg: str) -> str:
+        """마지막 시도가 시간 초과로 끝났을 때 사람이 읽을 글. 이때 남은 변경은 step 커밋에 담긴다(_commit_step)."""
+        minutes = self._config["timeouts_sec"]["step"] // SECONDS_PER_MINUTE
+        return self._with_detail(
+            f"마지막 시도가 제한 시간 {minutes}분을 넘겨 끊겼다. 그때까지의 변경은 이 step의 커밋에 들어 있다.", err_msg)
+
+    @staticmethod
+    def _denial_hint(output: dict) -> str:
+        """권한 모드가 막은 도구 호출이 있으면 다음 시도와 사람에게 알릴 글. 없으면 빈 문자열."""
+        denials = [d for d in result_json(output).get("permission_denials") or [] if isinstance(d, dict)]
+        if not denials:
+            return ""
+        tools = ", ".join(dict.fromkeys(str(d.get("tool_name", "?")) for d in denials))
+        return (f"\n권한 문제로 거부된 도구 호출 {len(denials)}건({tools}). 같은 호출을 되풀이하지 말고 다른 방법을 써라. "
+                "그 호출 없이는 끝낼 수 없으면 blocked로 기록하라"
+                "(사람이 harness.config.json의 roles.worker.permission_mode나 허용 규칙을 정한다).")
 
     def _invoke_claude(self, step: dict, preamble: str) -> dict:
         step_num, step_name = step["step"], step["name"]
@@ -306,8 +412,10 @@ class StepExecutor:
 
         step_text = step_file.read_text()
         lessons = review.relevant_lessons([step_text], Path(self._root) / "docs" / "LESSONS.md")
+        started = _clock()
         result = self._run_claude(preamble + review.lessons_section("지켜야 할 LESSONS", lessons)
                                   + self._fixed_ac_section(step) + step_text)
+        elapsed = int(_clock() - started)
 
         if result.returncode != 0:
             print(f"\n  WARN: Claude가 비정상 종료됨 (code {result.returncode})")
@@ -318,10 +426,14 @@ class StepExecutor:
             "step": step_num, "name": step_name,
             "exitCode": result.returncode,
             "stdout": result.stdout, "stderr": result.stderr,
+            # 이 실행이 실제로 걸린 시간. 시간 초과로 끊긴 실행은 claude의 결과(duration_ms)가 없다.
+            "elapsed_sec": elapsed,
         }
         out_path = self._phase_dir / f"step{step_num}-output.json"
         with open(out_path, "w") as f:
             json.dump(output, f, indent=2, ensure_ascii=False)
+        # 띄울 때마다 여기서 센다. 한도로 끊겼다가 다시 돈 실행은 마지막 결과만 호출부로 돌아가므로, 거기서 세면 앞의 것이 빠진다.
+        self._record_usage(step_num, output, self._current_role())
 
         return output
 
@@ -329,7 +441,8 @@ class StepExecutor:
         """사용량 한도에 걸리면 기다렸다가 같은 시도를 다시 한다. 재시도 횟수는 쓰지 않는다.
         worker가 step을 마무리(completed·blocked·error)한 뒤 한도로 끝났으면 다시 돌리지 않는다."""
         return self._wait_out_limit(lambda: self._invoke_claude(step, preamble),
-                                    lambda: self._step_status(step["step"]) in self.SETTLED_STATUSES)
+                                    lambda: self._step_status(step["step"]) in self.SETTLED_STATUSES,
+                                    step_num=step["step"])
 
     def _step_status(self, step_num: int) -> str:
         steps = self._read_json(self._index_file)["steps"]
@@ -339,7 +452,18 @@ class StepExecutor:
     def _output(result: subprocess.CompletedProcess) -> dict:
         return {"exitCode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
 
-    def _wait_out_limit(self, run, is_settled=lambda: False) -> dict:
+    def _note_limit_wait(self, seconds: int, step_num: Optional[int] = None):
+        """사용량 한도에서 기다린 시간을 phase 합계에, step을 돌리던 중이면 그 step의 usage에도 더한다.
+        동시에 돌리는 phase 수(parallel.max_worktrees)를 올릴지 내릴지를 정하는 근거다."""
+        index = self._read_json(self._index_file)
+        index[self.LIMIT_WAIT_KEY] = index.get(self.LIMIT_WAIT_KEY, 0) + seconds
+        for s in index["steps"]:
+            if s["step"] == step_num:
+                usage = s.setdefault("usage", {})
+                usage[self.LIMIT_WAIT_KEY] = usage.get(self.LIMIT_WAIT_KEY, 0) + seconds
+        self._write_json(self._index_file, index)
+
+    def _wait_out_limit(self, run, is_settled=lambda: False, step_num: Optional[int] = None) -> dict:
         total = self._config["timeouts_sec"].get("limit_wait", self.LIMIT_WAIT_TOTAL_DEFAULT_SEC)
         delay, waited = self.LIMIT_WAIT_FIRST_SEC, 0
         while True:
@@ -350,6 +474,7 @@ class StepExecutor:
             print(f"  ⏳ 사용량 한도 — {pause // 60}분 기다린 뒤 같은 시도를 다시 합니다 (누적 {waited // 60}분)")
             time.sleep(pause)
             waited += pause
+            self._note_limit_wait(pause, step_num)
             delay = min(delay * 2, self.LIMIT_WAIT_MAX_SEC)
 
     # --- 고정 AC ---
@@ -435,7 +560,7 @@ class StepExecutor:
         step_num = step["step"]
         current = next(s for s in self._read_json(self._index_file)["steps"] if s["step"] == step_num)
         status = current.get("status", "pending")
-        err = current.get("error_message", "Step did not update status")
+        err = current.get("error_message", self.NO_STATUS_MESSAGE)
         # status와 관계없이 먼저 되돌린다. error 분기의 커밋이 고친 AC 파일을 담으면 안 된다.
         files_error = self._restore_ac_files(step, base)
         if status in ("blocked", "error") or not (step.get("ac") or step.get("ac_files")):
@@ -467,8 +592,12 @@ class StepExecutor:
 
     def _print_models(self):
         roles = self._config["roles"]
-        named = [("worker", roles["worker"])] + [(r["name"], r) for r in roles["reviewers"]]
-        print("  Models: " + ", ".join(f"{n}: {r['model'] or 'CLI 기본'}" for n, r in named))
+        worker = roles["worker"]
+        named = [("worker", worker)] + [(r["name"], r) for r in roles["reviewers"]]
+        print("  Models: " + ", ".join(f"{n}: {self._role_label(r)}" for n, r in named))
+        ladder = [self._role_label(cfg.worker_role(self._config, level))
+                  for level in range(1, len(worker.get("escalation") or []) + 1)]
+        print(f"  Worker: 권한 {cfg.permission_args(worker)[1]}" + (f", 재시도 {' → '.join(ladder)}" if ladder else ""))
         age = cfg.selection_age_days(self._config, _today())
         selected_at = self._config.get("selection", {}).get("selected_at") or "없음"
         print(f"  Selected at: {selected_at} (artificialanalysis.ai/models)")
@@ -510,20 +639,30 @@ class StepExecutor:
         if missing:
             self._block_step(step_num, step_name, f"고정 AC 파일이 기준 커밋({base[:7]})에 없음: {', '.join(missing)}. "
                              "커밋하고 index.json의 ac_base를 지운 뒤 다시 실행")
+        step_effort = step.get("effort")
+        if step_effort and step_effort not in cfg.EFFORT_LEVELS:
+            self._block_step(step_num, step_name, f"index.json에 적힌 이 step의 effort '{step_effort}'는 쓸 수 없다"
+                             f"(허용: {', '.join(cfg.EFFORT_LEVELS)}). 고친 뒤 다시 실행")
         ac_was_red = self._ac_red_before_work(step)
+        # 재시도 단계. 실패한 시도 뒤에만 올린다(cfg.worker_role). 첫 시도는 기본 역할(또는 step이 정한 effort)로 돈다.
+        level = 0
 
         for attempt in range(1, self.MAX_RETRIES + 1):
             index = self._read_json(self._index_file)
             step_context = self._build_step_context(index)
             preamble = self._build_preamble(step_context, prev_error)
+            role = cfg.worker_role(self._config, level, step_effort)
 
             tag = f"Step {step_num}/{self._total - 1} ({done} done): {step_name}"
             if attempt > 1:
-                tag += f" [retry {attempt}/{self.MAX_RETRIES}]"
+                tag += f" [retry {attempt}/{self.MAX_RETRIES}" + (f", {self._role_label(role)}" if level else "") + "]"
 
-            with progress_indicator(tag) as pi:
+            with self._worker_at(level, step_effort), progress_indicator(tag) as pi:
                 output = self._invoke_until_unlimited(step, preamble)
                 elapsed = int(pi.elapsed)
+            # 시간이 모자랐던 시도를 더 오래 생각하는 단계로 올리면 또 시간 초과로 끝난다. 그때는 같은 단계로 이어서 한다.
+            if output["exitCode"] != self.TIMEOUT_EXIT_CODE:
+                level += 1
 
             if is_usage_limited(output) and self._step_status(step_num) not in self.SETTLED_STATUSES:
                 self._set_step(step_num, status="blocked",
@@ -536,9 +675,10 @@ class StepExecutor:
                 for s in index["steps"]:
                     if s["step"] == step_num:
                         s["completed_at"] = ts
+                usage = next((s.get("usage", {}) for s in index["steps"] if s["step"] == step_num), {})
                 self._write_json(self._index_file, index)
                 self._commit_step(step_num, step_name)
-                print(f"  ✓ Step {step_num}: {step_name} [{elapsed}s]")
+                print(f"  ✓ Step {step_num}: {step_name} [{elapsed}s{self._usage_note(usage)}]")
                 return True
 
             if status == "blocked":
@@ -553,6 +693,13 @@ class StepExecutor:
                 self._record_progress("blocked", f"step {step_num} {step_name} — {reason}")
                 sys.exit(2)
 
+            timed_out = output["exitCode"] == self.TIMEOUT_EXIT_CODE
+            if attempt < self.MAX_RETRIES:
+                # 다음 시도의 worker가 읽을 글이다.
+                err_msg = (self._timeout_note(err_msg) if timed_out else err_msg) + self._denial_hint(output)
+            else:
+                # 이어받을 시도가 없다. error_message·PROGRESS로 사람이 읽을 글이다.
+                err_msg = (self._timeout_fact(err_msg) if timed_out else err_msg) + self._denial_hint(output)
             if attempt < self.MAX_RETRIES:
                 for s in index["steps"]:
                     if s["step"] == step_num:
@@ -634,20 +781,43 @@ class StepExecutor:
         previous = self._read_json(out)
         return previous if previous.get("blocking") and previous.get("head") else None
 
+    @staticmethod
+    def _review_cost(result: Optional[dict]) -> float:
+        """리뷰 한 번의 비용(목록가 추정). 비용을 알려 주는 리뷰어(claude)의 합이다."""
+        return sum(u.get("cost_usd", 0) for u in ((result or {}).get("usage") or {}).values())
+
+    def _save_review_cost(self, cost: float) -> float:
+        """지금까지의 리뷰 비용을 바로 index.json에 남기고 그 값을 돌려준다. 리뷰 게이트는 도중에 phase를 막고 끝날 수
+        있다(수정 세션의 사용량 한도, 검증 리뷰어 전원 실패). 끝에서만 쓰면 그 실행의 비용이 빠지고, 재개할 때
+        그 전 리뷰의 옛 값에서 이어 세게 된다. 비용이 없으면(비용을 알려 주지 않는 리뷰어만 돎) 키를 두지 않는다."""
+        index = self._read_json(self._index_file)
+        if cost:
+            index[self.REVIEW_COST_KEY] = round(cost, self.COST_DECIMALS)
+        else:
+            index.pop(self.REVIEW_COST_KEY, None)
+        self._write_json(self._index_file, index)
+        return cost
+
     def _review_phase(self) -> dict:
         """P0/P1이 있으면 수정 세션 후 수정분만 검증 리뷰한다. 남으면 phase를 blocked로 두고 종료한다."""
         out = self._phase_dir / "review.json"
         rounds = 0
-        result = self._run_review(out, previous=self._unresolved_review(out))
+        previous = self._unresolved_review(out)
+        # 차단 뒤 재실행이면 앞 실행까지 쓴 리뷰 비용에서 이어 센다. 처음부터 다시 하는 리뷰는 0에서 센다.
+        cost = self._read_json(self._index_file).get(self.REVIEW_COST_KEY, 0) if previous else 0
+        result = self._run_review(out, previous=previous)
+        cost = self._save_review_cost(cost + self._review_cost(result))
         while result and result["blocking"] and rounds < self.MAX_REVIEW_FIX_ROUNDS:
             rounds += 1
             self._fix_review_findings(result)
             result = self._run_review(out, previous=result)
+            cost = self._save_review_cost(cost + self._review_cost(result))
         if result is None:
             self._block_phase("review: 모든 리뷰어 실패 — 리뷰어 설정을 확인하거나 --no-review로 실행")
         index = self._read_json(self._index_file)
         index["review"] = {"risk_score": result["risk"]["score"], "risk_level": result["risk"]["level"],
-                           "blocking": result["blocking"], "rounds": rounds}
+                           "blocking": result["blocking"], "rounds": rounds,
+                           **({"cost_usd": round(cost, self.COST_DECIMALS)} if cost else {})}
         self._write_json(self._index_file, index)
         if result["blocking"]:
             self._block_phase(f"review: P0/P1 {result['blocking']}건 남음 — phases/{self._phase_dir_name}/review.json 참고")
@@ -665,6 +835,15 @@ class StepExecutor:
             f"- step {s['step']} {s['name']}: {s['summary']}"
             for s in index["steps"] if s["status"] == "completed" and s.get("summary")
         ]
+        usages = [s["usage"] for s in index["steps"] if s.get("usage")]
+        if usages:
+            runs, turns, cost = (sum(u.get(key, 0) for u in usages) for key in ("attempts", "turns", "cost_usd"))
+            lines.append(f"- worker 사용량: {runs}회 실행, {turns}턴, 약 ${cost:.2f}(목록가 추정)")
+        if rv and rv.get("cost_usd"):
+            lines.append(f"- 리뷰 사용량: 약 ${rv['cost_usd']:.2f}(claude 리뷰어, 목록가 추정)")
+        waited = index.get(self.LIMIT_WAIT_KEY, 0)
+        if waited:
+            lines.append(f"- 사용량 한도 대기: {waited // SECONDS_PER_MINUTE}분")
         sha = self._run_git("rev-parse", "--short", "HEAD").stdout.strip()
         lines.append(f"- 커밋: {self._base_branch}..{sha}")
         return "\n".join(lines) + "\n\n"
