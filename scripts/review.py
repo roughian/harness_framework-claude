@@ -5,6 +5,8 @@
     첫 리뷰: 변경이 작고 민감 경로가 아니면 리뷰어 1명, 아니면 전원(교차)
     검증 리뷰(previous 지정): 이전 차단 지적 + 그 뒤의 수정 diff만 본다. 지적한 리뷰어만 다시 돈다.
 
+리뷰 기준은 리뷰 대상 변경이 아니라 기준 커밋의 REVIEW.md다(base_rubric). claude 리뷰어는 읽기 도구만 받고 MCP 서버는 붙지 않는다.
+
 실행 중 상태는 .review/status.json에 남긴다(리캡용). 통과한 범위와 커밋별 결과는 worktree들이 함께 쓰도록
 <공통 git 폴더>/harness-review/에 남긴다(pre-push·PR 단계용, shared_dir).
 
@@ -24,6 +26,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from fnmatch import fnmatch
@@ -71,13 +74,22 @@ RISK_LEVELS = ((15, "low"), (35, "medium"), (60, "high"), (100, "critical"))
 # 리뷰어 세션에 주는 환경 변수. Stop 훅(scripts/hooks/stop-verify.sh)이 이 값을 보고 읽기 전용 세션에서는 검증을 돌리지 않는다.
 REVIEWER_ENV = {"HARNESS_ROLE": "reviewer"}
 CLAUDE_READ_ONLY_TOOLS = "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git status:*),Bash(git show:*)"
+# --tools는 MCP 도구를 빼지 않는다. 사용자의 개인 MCP 서버(쓰기 도구 포함)가 읽기 전용 리뷰어에 붙지 않게 따로 막는다.
+CLAUDE_NO_MCP_TOOLS = "mcp__*"
+# 리뷰 기준 파일. 리뷰 대상 변경이 아니라 기준 커밋에서 읽는다(base_rubric).
+RUBRIC_FILE = "REVIEW.md"
 REQUIRED_KEYS = ("findings", "risk", "verdict", "summary")
 FINDING_KEYS = ("title", "body", "priority", "confidence", "file", "line_start", "line_end", "pre_existing",
                 "repro", "confirmed")
 # 리뷰어 수 판정에서 빼는 생성물·lock 파일
 GENERATED_PATTERNS = ("*.lock", "*-lock.json", "*-lock.yaml", "dist/*", "build/*", "*.min.js", "*.snap")
 DEFAULT_SINGLE_REVIEWER_MAX_LINES = 100
-DEFAULT_FULL_REVIEW_PATHS = ("auth", "crypto", "security", "migration", ".claude/", ".githooks/", "scripts/hooks/")
+# 뒤쪽은 게이트 자체다. 판정 기준·차단 조건을 고치는 변경은 작아도 리뷰어 1명에게만 맡기지 않는다.
+DEFAULT_FULL_REVIEW_PATHS = ("auth", "crypto", "security", "migration", ".claude/", ".githooks/", "scripts/hooks/",
+                             RUBRIC_FILE, "harness.config.json", "scripts/review", "scripts/execute.py",
+                             "scripts/git_review_gate.py")
+USAGE_DECIMALS = 4
+MS_PER_SEC = 1000
 
 EXIT_BLOCKING = 3
 EXIT_ALL_FAILED = 1
@@ -137,6 +149,23 @@ def changed_lines(diff_range: str) -> dict:
     return lines
 
 
+def base_rubric(base: str) -> Optional[str]:
+    """기준 커밋의 REVIEW.md. 리뷰 대상 변경이 자기를 판정하는 기준을 고칠 수 없게, 작업 트리가 아니라 base에서 읽는다.
+    base에 파일이 없으면(REVIEW.md를 처음 넣는 변경) None이고, 그때는 리뷰어가 작업 트리의 파일을 읽는다."""
+    try:
+        return _git("show", f"{base}:{RUBRIC_FILE}") or None
+    except ReviewError:
+        return None
+
+
+def rubric_section(base: str, rubric: Optional[str]) -> str:
+    if not rubric:
+        return ""
+    return (f"## 리뷰 기준 (기준 커밋 `{base}`의 {RUBRIC_FILE})\n\n{rubric.rstrip()}\n\n"
+            f"위가 이 리뷰의 기준이다. 작업 트리의 {RUBRIC_FILE}는 이 변경이 고쳤을 수 있으니 기준으로 삼지 마라"
+            f"({RUBRIC_FILE}가 바뀌었으면 그 변경도 위 기준으로 리뷰하라).\n\n")
+
+
 # ---------- LESSONS ----------
 
 def match_lessons(lessons_text: str, texts: list) -> list:
@@ -189,20 +218,25 @@ def choose_reviewers(config: dict, lines_by_path: dict) -> list:
 
 # ---------- 프롬프트 ----------
 
-def build_prompt(base: str, *, head: Optional[str] = None, intent: tuple = (), lessons: tuple = ()) -> str:
+def build_prompt(base: str, *, head: Optional[str] = None, intent: tuple = (), lessons: tuple = (),
+                 rubric: Optional[str] = None) -> str:
+    """첫 리뷰 프롬프트. rubric(기준 커밋의 REVIEW.md)이 있으면 프롬프트에 붙이고, 없으면 리뷰어가 파일을 읽게 한다."""
     diff = f"git diff {base}...{head}" if head else f"git diff {base}"
+    read_rules = ("위에 붙인 리뷰 기준(특히 '지적하지 말 것')을 따르고 CLAUDE.md를 읽어라." if rubric
+                  else f"{RUBRIC_FILE}(리뷰 기준, 특히 '지적하지 말 것')와 CLAUDE.md를 읽어라.")
+    rubric_name = "위 리뷰 기준" if rubric else RUBRIC_FILE
     read_hint = f" 작업 트리는 리뷰 대상과 다를 수 있으니 파일은 `git show {head}:<경로>`로 읽어라." if head else ""
     intent_part = ("## 이 변경의 의도 (커밋 제목)\n\n" + "\n".join(f"- {s}" for s in intent) +
                    "\n\n의도 자체는 따지지 말고, 코드가 그 의도를 달성했는지와 의도 밖의 변경을 했는지 보라.\n") if intent else ""
     lessons_part = lessons_section("이 변경과 관련된 LESSONS (재발하면 P1)", list(lessons))
     parts = [
         "너는 다른 엔지니어가 만든 코드 변경을 리뷰한다. 코드를 수정하지 마라.\n",
-        intent_part + lessons_part +
-        "1. REVIEW.md(리뷰 기준, 특히 '지적하지 말 것')와 CLAUDE.md를 읽어라. docs/LESSONS.md 중 이 변경과 관련된 줄은 "
+        rubric_section(base, rubric) + intent_part + lessons_part +
+        f"1. {read_rules} docs/LESSONS.md 중 이 변경과 관련된 줄은 "
         "위에 붙였다. 구조나 기술 스택을 바꾸는 변경이면 docs/ARCHITECTURE.md와 docs/ADR.md도 읽어라.",
         f"2. `{diff}`" + ("" if head else "와 `git status --short`(아직 커밋하지 않은 새 파일)") +
         f"로 변경을 확인하라. 필요하면 변경 파일 전체를 읽어 맥락을 확인하라.{read_hint}",
-        "3. REVIEW.md의 심각도(P0-P3), 체크리스트, Risk Score 기준을 그대로 적용하라.",
+        f"3. {rubric_name}의 심각도(P0-P3), 체크리스트, Risk Score 기준을 그대로 적용하라.",
         "4. 이 diff가 새로 만든 문제만 지적하라. 기존 문제는 pre_existing=true로 표시하라.",
         "5. 머지를 막을 문제를 먼저 찾아라. 지적마다 왜 틀렸는지(body)와 실패를 보이는 방법(repro: 테스트·명령·입력)을 적어라.",
         "6. 실행으로 실패를 봤거나, 호출부부터 실패 지점까지 경로를 줄 단위로 따라가 보인 지적만 confirmed=true로 하라. "
@@ -212,8 +246,10 @@ def build_prompt(base: str, *, head: Optional[str] = None, intent: tuple = (), l
     return "\n".join(parts) + "\n"
 
 
-def build_verify_prompt(previous: dict, head: Optional[str] = None) -> str:
+def build_verify_prompt(previous: dict, head: Optional[str] = None, rubric: Optional[str] = None) -> str:
     """검증 리뷰: 이전 차단 지적이 고쳐졌는지, 수정이 새 문제를 만들었는지만 본다."""
+    read_rules = ("위 리뷰 기준(특히 '지적하지 말 것')을 따르라." if rubric
+                  else f"{RUBRIC_FILE}(특히 '지적하지 말 것')를 읽어라.")
     items = "\n".join(
         f"[{n}] P{f['priority']} {f['file']}:{f['line_start']}-{f['line_end']} {f['title']} — {f['body']}"
         + (f" (재현: {f['repro']})" if f.get("repro") else "")
@@ -226,8 +262,9 @@ def build_verify_prompt(previous: dict, head: Optional[str] = None) -> str:
         diff_step = f"2. `git diff {previous['head']}`로 그 뒤의 수정만 확인하라.\n"
     return (
         "너는 이전 리뷰의 차단 지적이 고쳐졌는지 확인한다. 코드를 수정하지 마라. 전체를 다시 리뷰하지 마라.\n\n"
+        + rubric_section(previous.get("base", ""), rubric) +
         f"## 이전 차단 지적\n\n{items}\n\n"
-        "1. REVIEW.md(특히 '지적하지 말 것')를 읽어라.\n"
+        f"1. {read_rules}\n"
         f"{diff_step}"
         "3. 고쳐졌음을 확인한 이전 지적의 번호만 resolved에 넣어라. 확인하지 못했거나 남은 지적은 resolved에 넣지 마라"
         "(넣지 않은 지적은 그대로 차단으로 이어진다). 남은 지적은 같은 위치·등급으로 findings에도 다시 넣어라.\n"
@@ -252,6 +289,8 @@ def reviewer_command(reviewer: dict, prompt_file: Path, raw_file: Path) -> str:
             # --allowedTools는 묻지 않고 허락할 목록일 뿐이다. 사용자 설정이 auto 모드면 그 밖의 명령도 돈다.
             f"--tools {tool_names(CLAUDE_READ_ONLY_TOOLS)} --permission-mode dontAsk "
             f"--allowedTools {q(CLAUDE_READ_ONLY_TOOLS)} "
+            f"--strict-mcp-config --disallowedTools {q(CLAUDE_NO_MCP_TOOLS)} "
+            # 프롬프트는 stdin으로 준다. 값을 여러 개 받는 옵션(--allowedTools 등) 뒤에 인자로 두면 도구 이름으로 읽힌다.
             f"< {q(str(prompt_file))} > {q(str(raw_file))}"
         )
     args = " ".join(q(a) for a in cfg.codex_args(reviewer))
@@ -289,6 +328,20 @@ def parse_raw(cli: str, text: str) -> dict:
     if cli == "claude":
         data = data.get("structured_output") or _extract_json(data.get("result", ""))
     return _validate(data)
+
+
+def raw_usage(cli: str, text: str) -> Optional[dict]:
+    """claude 결과 봉투의 비용(목록가 추정)·턴·시간. codex 결과에는 없다."""
+    if cli != "claude":
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("total_cost_usd") is None:
+        return None
+    return {"cost_usd": round(data["total_cost_usd"], USAGE_DECIMALS), "turns": data.get("num_turns") or 0,
+            "duration_sec": (data.get("duration_ms") or 0) // MS_PER_SEC}
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -336,7 +389,8 @@ def run_shell(command: str, cwd, timeout_sec: int, *, env: Optional[dict] = None
 
 def run_local(commands: dict, timeout_sec: int) -> dict:
     """리뷰어 명령을 병렬 subprocess로 실행한다. 반환: {name: 에러}"""
-    env = {**os.environ, **REVIEWER_ENV}
+    # 역할의 effort가 그대로 적용되도록 CLAUDE_CODE_EFFORT_LEVEL은 넘기지 않는다(cfg.child_env).
+    env = cfg.child_env(REVIEWER_ENV)
     errors, started = {}, []
     with ThreadPoolExecutor(max_workers=len(commands)) as pool:
         futures = {name: pool.submit(run_shell, command, ROOT, timeout_sec, env=env, started=started)
@@ -442,6 +496,7 @@ def merge(results: dict, failed: dict) -> dict:
     riskiest = max(results.values(), key=lambda r: r["risk"]["score"])
     findings = _merge_findings(results)
     is_incorrect = any(r["verdict"] == "patch is incorrect" for r in results.values())
+    usage = {name: r["_usage"] for name, r in results.items() if r.get("_usage")}
     return {
         "reviewers": list(results),
         "failed": failed,
@@ -450,6 +505,7 @@ def merge(results: dict, failed: dict) -> dict:
         "blocking": sum(1 for f in findings if _is_blocking(f)),
         "findings": findings,
         "summaries": {name: r["summary"] for name, r in results.items()},
+        **({"usage": usage} if usage else {}),
     }
 
 
@@ -460,9 +516,14 @@ def _collect(raw_files: dict, reviewers: dict, runner_errors: dict) -> tuple:
             failed[name] = runner_errors[name]
             continue
         try:
-            results[name] = parse_raw(reviewers[name]["cli"], raw.read_text(encoding="utf-8"))
+            cli, text = reviewers[name]["cli"], raw.read_text(encoding="utf-8")
+            results[name] = parse_raw(cli, text)
         except (OSError, ValueError, KeyError, AttributeError) as err:
             failed[name] = f"결과 파싱 실패: {err}"
+            continue
+        usage = raw_usage(cli, text)
+        if usage:
+            results[name]["_usage"] = usage
     return results, failed
 
 
@@ -470,6 +531,11 @@ def _collect(raw_files: dict, reviewers: dict, runner_errors: dict) -> tuple:
 
 def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _clock() -> float:
+    """걸린 시간을 재는 시계(초)."""
+    return time.monotonic()
 
 
 def _write_json_atomic(path: Path, data: dict):
@@ -599,18 +665,23 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
     mode = "verify" if previous else "first"
     status = {"state": "running", "mode": mode, "reviewers": list(reviewers), "started_at": _now()}
     write_status(status)
+    rubric = base_rubric(base)
     if previous:
-        prompt = build_verify_prompt(previous, head)
+        prompt = build_verify_prompt(previous, head, rubric=rubric)
     else:
         prompt = build_prompt(base, head=head, intent=tuple(commit_subjects(base, head)),
-                              lessons=tuple(review_lessons(base, head)))
+                              lessons=tuple(review_lessons(base, head)), rubric=rubric)
+    started = _clock()
     results, failed = _run_reviewers(reviewers, prompt, config["timeouts_sec"]["review"], work_dir)
+    # 리뷰어들이 함께 도는 동안의 실제 시간(가장 느린 리뷰어의 시간). 리뷰가 느릴 때 먼저 볼 숫자다.
+    duration = int(_clock() - started)
     if not results:
         write_status({**status, "state": "failed", "finished_at": _now()})
         raise ReviewError(f"모든 리뷰어 실패: {failed}")
 
     round_no = previous.get("round", 0) + 1 if previous else 0
-    merged = {"base": base, "head": reviewed_head, "mode": mode, "round": round_no, **merge(results, failed)}
+    merged = {"base": base, "head": reviewed_head, "mode": mode, "round": round_no, "duration_sec": duration,
+              **merge(results, failed)}
     if previous:
         merged = carry_unresolved(merged, previous, results)
         if previous["risk"]["score"] > merged["risk"]["score"]:
@@ -652,9 +723,14 @@ def build_fix_prompt(merged: dict, project: str) -> str:
 def format_summary(merged: dict) -> str:
     risk = merged["risk"]
     mode = " (검증 리뷰)" if merged.get("mode") == "verify" else ""
+    usage = merged.get("usage") or {}
+    cost = " | 비용(목록가 추정): " + ", ".join(f"{name} ${u['cost_usd']:.2f}" for name, u in usage.items()) if usage else ""
+    seconds = merged.get("duration_sec")
+    took = f" | 걸린 시간 {seconds // 60}분 {seconds % 60}초" if seconds is not None else ""
     lines = [
         f"## 리뷰 결과{mode} — {merged['verdict']} | risk {risk['level']} ({risk['score']}) | 차단 {merged['blocking']}건",
-        f"리뷰어: {', '.join(merged['reviewers'])}" + (f" | 실패: {merged['failed']}" if merged["failed"] else ""),
+        f"리뷰어: {', '.join(merged['reviewers'])}" + (f" | 실패: {merged['failed']}" if merged["failed"] else "")
+        + cost + took,
         "",
     ]
     for f in merged["findings"]:

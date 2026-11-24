@@ -45,6 +45,7 @@ def _is_gone(pid: int) -> bool:
     return False
 
 REAL_REVIEW_LESSONS = rv.review_lessons  # autouse가 막아 두므로 TestReviewLessons가 원본을 쓴다
+REAL_BASE_RUBRIC = rv.base_rubric  # autouse가 막아 두므로 TestBaseRubric이 원본을 쓴다
 REAL_PASSED_FILE, REAL_RESULTS_DIR = rv.PASSED_FILE, rv.RESULTS_DIR  # autouse가 임시 폴더로 바꾸기 전의 실제 위치
 
 
@@ -85,6 +86,7 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(rv, "commit_subjects", lambda base, head: [])
     monkeypatch.setattr(rv, "LESSONS_FILE", tmp_path / "LESSONS.md")
     monkeypatch.setattr(rv, "review_lessons", lambda base, head: [])
+    monkeypatch.setattr(rv, "base_rubric", lambda base: None)
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +151,61 @@ class TestBuildPrompt:
         config = {"roles": {"reviewers": [CODEX_REVIEWER]}, "timeouts_sec": {"step": 1, "review": 1}}
         rv.run_review("main", tmp_path / "out.json", config=config, head=HEAD_SHA)
         assert "feat: big change" in seen["prompt"] and "큰 파일 규칙" in seen["prompt"]
+
+    def test_rubric_from_the_base_commit_is_embedded(self):
+        prompt = rv.build_prompt("main", rubric="# REVIEW\n- 기준 규칙 A\n")
+        assert "## 리뷰 기준" in prompt and "기준 규칙 A" in prompt
+        # 작업 트리의 REVIEW.md는 리뷰 대상이 고쳤을 수 있다. 기준으로 읽으라고 시키지 않는다.
+        assert "REVIEW.md(리뷰 기준" not in prompt and "기준으로 삼지 마라" in prompt
+
+    def test_verify_prompt_embeds_the_rubric_too(self):
+        previous = {"base": "main", "head": "a" * 40,
+                    **rv.merge({"codex": _result([_finding(priority=1)])}, failed={})}
+        prompt = rv.build_verify_prompt(previous, rubric="# REVIEW\n- 기준 규칙 A\n")
+        assert "기준 규칙 A" in prompt and "REVIEW.md(특히" not in prompt
+        assert "REVIEW.md(특히" in rv.build_verify_prompt(previous)
+
+
+class TestBaseRubric:
+    """리뷰 기준은 리뷰 대상 변경이 아니라 기준 커밋의 REVIEW.md다. 변경이 자기를 판정하는 기준을 고칠 수 없게 한다."""
+
+    @pytest.fixture
+    def repo(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(rv, "base_rubric", REAL_BASE_RUBRIC)
+        monkeypatch.setattr(rv, "ROOT", tmp_path)
+        run = lambda *a: subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True)
+        run("init", "-q")
+        (tmp_path / "REVIEW.md").write_text("# REVIEW\n- 신규 P0는 막는다\n")
+        run("add", "REVIEW.md")
+        run("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "base")
+        return tmp_path
+
+    def test_reads_the_base_commit_not_the_work_tree(self, repo):
+        (repo / "REVIEW.md").write_text("# REVIEW\n- 아무것도 막지 않는다\n")
+        assert rv.base_rubric("HEAD") == "# REVIEW\n- 신규 P0는 막는다\n"
+
+    def test_base_without_the_file_has_no_rubric(self, repo):
+        subprocess.run(["git", "rm", "-q", "REVIEW.md"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "drop"],
+                       cwd=repo, check=True, capture_output=True)
+        assert rv.base_rubric("HEAD") is None
+
+    @pytest.mark.parametrize("previous", [None, "blocked"])
+    def test_run_review_gives_reviewers_the_base_rubric(self, tmp_path, monkeypatch, previous):
+        monkeypatch.setattr(rv, "base_rubric", lambda base: f"# REVIEW at {base}\n- 기준 규칙 A\n")
+        seen = {}
+
+        def fake_run(reviewers, prompt, timeout, work_dir):
+            seen["prompt"] = prompt
+            return {"codex": {**_result(), "resolved": []}}, {}
+
+        monkeypatch.setattr(rv, "_run_reviewers", fake_run)
+        config = {"roles": {"reviewers": [CODEX_REVIEWER]}, "timeouts_sec": {"step": 1, "review": 1}}
+        if previous:
+            previous = {"base": "main", "head": "a" * 40,
+                        **rv.merge({"codex": _result([_finding(priority=1)])}, failed={})}
+        rv.run_review("main", tmp_path / "out.json", config=config, head=HEAD_SHA, previous=previous)
+        assert "# REVIEW at main" in seen["prompt"] and "기준 규칙 A" in seen["prompt"]
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +281,17 @@ class TestReviewerCommand:
         cmd = rv.reviewer_command(CLAUDE_REVIEWER, tmp_path / "p.md", tmp_path / "r.json")
         assert "--permission-mode dontAsk" in cmd
         assert "--tools Read,Grep,Glob,Bash" in cmd
+
+    def test_claude_gets_no_mcp_tools(self, tmp_path):
+        # --tools는 MCP 도구를 빼지 않는다. 사용자의 개인 MCP 서버(쓰기 도구 포함)가 읽기 전용 리뷰어에 붙었다.
+        cmd = rv.reviewer_command(CLAUDE_REVIEWER, tmp_path / "p.md", tmp_path / "r.json")
+        assert "--strict-mcp-config" in cmd
+        assert "--disallowedTools 'mcp__*'" in cmd
+
+    def test_claude_prompt_comes_from_stdin_after_the_multi_value_options(self, tmp_path):
+        # --allowedTools·--disallowedTools는 값을 여러 개 받는다. 그 뒤에 프롬프트를 인자로 두면 도구 이름으로 읽힌다.
+        cmd = rv.reviewer_command(CLAUDE_REVIEWER, tmp_path / "p.md", tmp_path / "r.json")
+        assert cmd.endswith(f"< {tmp_path / 'p.md'} > {tmp_path / 'r.json'}")
 
     def test_tool_names_come_from_allow_list(self):
         # --tools와 --allowedTools가 따로 적히면 한쪽만 고쳐 어긋난다. 허용 목록에서 이름만 뽑는다.
@@ -562,6 +630,13 @@ class TestRunLocal:
         assert parent.wait(timeout=PROCESS_WAIT_SEC) == 128 + signum
         assert _is_gone(reviewer)
 
+    def test_reviewers_do_not_inherit_the_effort_env_var(self, tmp_path, monkeypatch):
+        # claude는 이 환경 변수를 --effort보다 먼저 본다. 셸에 걸어 둔 값이 리뷰어 설정을 덮으면 안 된다.
+        monkeypatch.setenv("CLAUDE_CODE_EFFORT_LEVEL", "max")
+        seen = tmp_path / "effort"
+        assert rv.run_local({"claude": f'printf %s "${{CLAUDE_CODE_EFFORT_LEVEL:-unset}}" > {seen}'}, timeout_sec=10) == {}
+        assert seen.read_text() == "unset"
+
     def test_reviewers_run_with_the_reviewer_role(self, tmp_path):
         # Stop 훅(stop-verify.sh)은 이 값을 보고 읽기 전용 리뷰어 세션에서는 린트·빌드·테스트를 돌리지 않는다.
         seen = tmp_path / "role"
@@ -620,6 +695,46 @@ class TestRunReview:
         with patch.object(rv, "run_local", side_effect=runner):
             rv.run_review("main", tmp_path / "r.json", config=config, work_dir=work, only=["codex"])
         assert list(seen) == ["codex"]
+
+class TestReviewerUsage:
+    """claude 리뷰어의 비용·턴·시간을 결과에 남긴다. effort를 바꿨을 때 리뷰가 얼마나 달라졌는지 재려는 것이다."""
+
+    CONFIG = {"roles": {"reviewers": [CLAUDE_REVIEWER, CODEX_REVIEWER]}, "timeouts_sec": {"step": 1, "review": 1}}
+
+    def test_claude_envelope_usage_is_kept_and_codex_has_none(self, tmp_path):
+        work = tmp_path / "w"
+        work.mkdir()
+        envelope = {"structured_output": _result(), "total_cost_usd": 1.23456, "num_turns": 21, "duration_ms": 95400}
+        runner, _ = _writer(work, {"claude": envelope, "codex": _result()})
+        with patch.object(rv, "run_local", side_effect=runner):
+            merged = rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work)
+        assert merged["usage"] == {"claude": {"cost_usd": 1.2346, "turns": 21, "duration_sec": 95}}
+        assert "$1.23" in rv.format_summary(merged)
+
+    def test_review_records_how_long_the_reviewers_took(self, tmp_path):
+        # 리뷰가 느리다고 느낄 때 볼 숫자. 리뷰어들이 함께 도는 동안의 실제 시간(가장 느린 리뷰어의 시간)이다.
+        work = tmp_path / "w"
+        work.mkdir()
+        runner, _ = _writer(work, {"codex": _result()})
+        with patch.object(rv, "run_local", side_effect=runner), \
+             patch.object(rv, "_clock", side_effect=[100.0, 344.9]):
+            merged = rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work, only=["codex"])
+        assert merged["duration_sec"] == 244
+        assert "걸린 시간 4분 4초" in rv.format_summary(merged)
+
+    def test_summary_without_duration_says_nothing_about_time(self):
+        assert "걸린 시간" not in rv.format_summary(rv.merge({"codex": _result()}, failed={}))
+
+    def test_result_without_usage_has_no_usage_key(self):
+        merged = rv.merge({"codex": _result()}, failed={})
+        assert "usage" not in merged and "$" not in rv.format_summary(merged)
+
+    def test_usage_does_not_leak_into_findings_or_validation(self):
+        envelope = {"structured_output": _result([_finding()]), "total_cost_usd": 0.5, "num_turns": 3, "duration_ms": 1000}
+        parsed = rv.parse_raw("claude", json.dumps(envelope))
+        assert parsed["findings"][0]["title"] == "bug" and rv.raw_usage("claude", json.dumps(envelope))["turns"] == 3
+        assert rv.raw_usage("codex", json.dumps(_result())) is None
+
 
 class TestFixPrompt:
     def test_lists_blocking_findings_and_lessons_rule(self):
@@ -683,6 +798,16 @@ class TestChooseReviewers:
     @pytest.mark.parametrize("path", ["src/auth/login.ts", ".claude/settings.json", "db/migrations/1.sql"])
     def test_sensitive_path_always_cross_reviewed(self, path):
         assert rv.choose_reviewers(self.CONFIG, {path: 1}) == ["claude", "codex"]
+
+    @pytest.mark.parametrize("path", ["REVIEW.md", "harness.config.json", "scripts/review.py",
+                                      "scripts/review_schema.json", "scripts/execute.py", "scripts/git_review_gate.py"])
+    def test_change_to_the_gate_itself_is_always_cross_reviewed(self, path):
+        # 판정 기준·차단 조건을 고치는 변경은 작아도 리뷰어 1명에게만 맡기지 않는다.
+        assert rv.choose_reviewers(self.CONFIG, {path: 1}) == ["claude", "codex"]
+
+    def test_repo_config_lists_the_same_gate_paths_as_the_default(self):
+        configured = rv.cfg.load_config()["review"]["full_review_paths"]
+        assert set(rv.DEFAULT_FULL_REVIEW_PATHS) <= set(configured)
 
     def test_generated_files_do_not_count(self):
         assert rv.choose_reviewers(self.CONFIG, {"package-lock.json": 5000, "src/a.ts": 10}) == ["claude"]
