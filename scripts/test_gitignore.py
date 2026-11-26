@@ -17,6 +17,8 @@ def _is_ignored(path: str) -> bool:
     ".env", ".env.local", ".env.production", "apps/web/.env.local",
     "coverage/lcov.info", "scripts/__pycache__/x.pyc", ".pytest_cache/v/x", ".review/latest.json",
     "phases/0-mvp/step0-output.json", "phases/0-mvp/run.log",
+    # Claude Code가 에이전트마다 만드는 worktree(isolation: worktree). 무시하지 않으면 `git add -A`가 저장소 안의 저장소로 커밋한다.
+    ".claude/worktrees/agent-a1/src/app/page.tsx", ".claude/worktrees/agent-a1/.git",
 ])
 def test_secrets_and_generated_files_are_ignored(path):
     assert _is_ignored(path)
