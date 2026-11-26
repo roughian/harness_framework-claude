@@ -1469,6 +1469,14 @@ class TestStatusAndCache:
         # 차단 결과를 보관하는 순간에는 통과 기록이 이미 없고, 통과를 기록하는 순간에는 통과 결과가 이미 보관돼 있다.
         assert seen == [("기록", False), ("기록", False), ("결과", 0)]
 
+    def test_recording_a_pass_does_not_lean_on_a_record_read_before_the_lock(self, monkeypatch):
+        # 잠그기 전에 "이미 통과로 남아 있다"고 읽고 건너뛰면, 그 사이에 다른 리뷰가 그 기록을 지웠을 때 통과가 사라진다.
+        # 덧붙일지는 잠근 뒤에 파일에 있는 줄을 보고 정한다.
+        monkeypatch.setattr(rv, "is_passed", lambda base, head: True)  # 잠그기 전에는 남아 있던 기록(지금은 지워졌다)
+        rv.record_passed("b" * 40, HEAD_SHA)
+        rv.record_passed("b" * 40, HEAD_SHA)
+        assert [line.split()[:2] for line in rv.PASSED_FILE.read_text().splitlines()] == [["b" * 40, HEAD_SHA]]
+
     def test_keeping_a_passing_result_records_the_range_it_was_given(self):
         rv.keep_result({"blocking": 0}, "b" * 40, HEAD_SHA)
         rv.keep_result({"blocking": 0}, "b" * 40, HEAD_SHA)  # 같은 범위를 다시 남겨도 줄이 늘지 않는다

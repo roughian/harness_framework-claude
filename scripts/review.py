@@ -13,6 +13,7 @@
 Usage:
     python3 scripts/review.py [--base main] [--out PATH] [--reviewers claude,codex] [--head SHA]
     python3 scripts/review.py --previous PATH [--out PATH] [--head SHA]   # 검증 리뷰. 기준은 그 결과의 것을 쓴다
+                                                                          # (기준 커밋이 남지 않은 옛 결과는 이어받지 않는다)
 
 Exit code: 0 차단 이슈 없음 / 3 P0·P1 있음 / 1 리뷰를 돌리지 못함(리뷰어 전원 실패, 설정·인자 오류)
 """
@@ -714,9 +715,9 @@ def _drop_records(head: str, patch_id: str) -> None:
 
 
 def record_passed(base: str, head: str):
-    """base..head를 통과로 남긴다(기록만). 리뷰 결과와 함께 남길 때는 keep_result를 쓴다."""
-    if is_passed(base, head):
-        return
+    """base..head를 통과로 남긴다(기록만). 리뷰 결과와 함께 남길 때는 keep_result를 쓴다.
+    덧붙일지는 잠근 뒤에 파일에 있는 줄을 보고 정한다. 잠그기 전에 is_passed로 보고 건너뛰면, 그 사이에 다른 리뷰가
+    그 기록을 지웠을 때 통과가 남지 않는다."""
     patch_id = range_patch_id(base, head)
     with _passed_file_locked():
         _add_record(base, head, patch_id)
