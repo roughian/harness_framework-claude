@@ -986,8 +986,8 @@ class StepExecutor:
             # 움직였을 때 리뷰가 보지 않은 범위가 통과로 남을 수 있다(그 커밋을 남기지 않은 옛 결과만 이름으로 구한다).
             head = self._run_git("rev-parse", "HEAD").stdout.strip()
             base = review_result.get("base_commit") or self._base_branch
-            review.record_passed(self._run_git("merge-base", base, head).stdout.strip(), head)
-            review.archive_result(review_result, head)
+            # 결과 보관과 통과 기록을 한 번에 한다. 따로 하면 같은 커밋의 다른 리뷰와 엇갈릴 때 둘이 다른 말을 한다.
+            review.keep_result(review_result, self._run_git("merge-base", base, head).stdout.strip(), head)
 
         risk = (review_result or {}).get("risk", {}).get("level")
         if self._auto_push and risk in self.PUSH_BLOCKED_RISK_LEVELS:
