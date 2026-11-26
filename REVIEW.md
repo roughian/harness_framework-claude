@@ -62,7 +62,7 @@
 | 36–60 | `risk:high` | AI 코멘트 + 시니어 1명 지정(설정했을 때). auto-merge 끔 |
 | 61–100 | `risk:critical` | high의 조치 + 즉시 사람 호출(@멘션). RFC 또는 ADR 링크가 없으면 머지 차단 |
 
-로컬에서는 high 이상이면 execute.py가 자동 push를 하지 않고 사람이 확인한다. `run_phases.py --watch`는 리뷰를 통과한 phase를 로컬 브랜치에 merge하지만, critical은 합치지 않고 사람에게 넘긴다(사람 없이 합치는 상한은 `harness.config.json`의 `parallel.auto_merge_max_risk`, 기본 high).
+로컬에서는 high 이상이면 execute.py가 자동 push를 하지 않고 사람이 확인한다. `run_phases.py --watch`는 리뷰를 통과한 phase를 로컬 브랜치에 merge하지만, critical은 합치지 않고 사람에게 넘긴다(사람 없이 합치는 상한은 `harness.config.json`의 `parallel.auto_merge_max_risk`, 기본 high). 고정 AC를 바꾼 phase와, 합치려는 범위 전체를 본 리뷰 결과가 없는 phase도 합치지 않고 넘긴다.
 
 ## 출력
 `scripts/review_schema.json` 형식의 JSON 하나만 출력한다. `summary`는 차단 지적 건수로 시작한다. 문제가 없으면 `findings: []`로 두고, 고칠 것이 없다고 분명히 적은 뒤 남은 위험이나 테스트 공백을 적는다.
