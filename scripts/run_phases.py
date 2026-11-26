@@ -8,7 +8,7 @@
 --watch: 끝날 때까지 돈다. 띄우기 → 기다리기 → 리뷰를 통과한 phase를 merge → 다음 묶음 띄우기를 되풀이하고,
   돌고 있는 것도 새로 띄울 것도 없으면 결과(merge된 것, 사람이 정해야 하는 것, 기다리는 것)를 모아 알리고 끝난다.
   이유: 한 묶음이 끝날 때마다 누군가 merge하고 다시 실행해 주기를 기다리면, 그 사이가 통째로 빈 시간이 된다.
-  합치는 것은 리뷰 게이트를 통과한 커밋이고(그 커밋의 최신 리뷰 결과에 차단 지적이 없어야 한다)
+  합치는 것은 리뷰 게이트를 통과한 커밋이고(그 커밋의 최신 리뷰 결과가 합치려는 범위를 본 것이고 차단 지적이 없어야 한다)
   위험도가 parallel.auto_merge_max_risk(기본 high) 이하인 phase뿐이다.
   합치기 전에 충돌을 메모리에서 먼저 확인하므로, 충돌하는 phase 때문에 이 폴더가 바뀌는 일은 없다.
 --watch 없이는 한 번 띄우고 끝난다. 앞선 phase를 merge한 뒤 다시 실행하면 다음 묶음이 시작된다.
@@ -28,6 +28,7 @@ Exit code: --watch 없이 — 0 정상 / 1 띄우지 못한 phase나 끝내지 �
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -62,6 +63,8 @@ WORKTREE_INCLUDE = ".worktreeinclude"
 # OSError: 실행 파일이 없다, 로컬 파일을 복사하지 못했다, execute.py를 띄우지 못했다 / ValueError: phase index나 herdr 응답을 읽을 수 없다.
 # 이 밖의 예외는 프로그램 오류라 잡지 않는다.
 LAUNCH_ERRORS = (RuntimeError, OSError, subprocess.SubprocessError, ValueError)
+# 커밋 해시 전체(SHA-1은 40자리, SHA-256 저장소는 64자리). 브랜치·태그 이름과 달리 나중에 다른 커밋을 가리키지 않는다.
+COMMIT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
 def _clock() -> float:
@@ -210,6 +213,21 @@ def risk_of(result: dict) -> tuple:
     return risk.get("level") or "", risk.get("score")
 
 
+def reviewed_from(root: Path, result: dict, head: str) -> str:
+    """보관된 리뷰 결과가 본 범위의 시작 커밋(그 리뷰의 기준과 head가 갈라진 곳). 알 수 없으면 빈 문자열.
+    기준은 결과에 남은 커밋(base_commit)으로 읽는다. 그것을 남기기 전의 결과는 base가 커밋 해시일 때만 쓴다.
+    브랜치 이름으로 남은 base는 그 뒤에 움직였을 수 있어, 그때 어디서부터 봤는지 말해 주지 못한다."""
+    base = result.get("base_commit") or result.get("base")
+    if not isinstance(base, str) or not COMMIT_ID.fullmatch(base):
+        return ""
+    return _git_out(root, "merge-base", base, head)
+
+
+def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
+    r = subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, descendant], cwd=root, capture_output=True)
+    return r.returncode == 0
+
+
 def is_merging(root: Path) -> bool:
     return bool(_git_out(root, "rev-parse", "-q", "--verify", "MERGE_HEAD"))
 
@@ -232,21 +250,40 @@ def merge_conflicts(root: Path, target: str, branch: str) -> tuple:
 def merge_phase(root: Path, name: str, worktree: Path, target: str,
                 max_risk: str = cfg.DEFAULT_AUTO_MERGE_MAX_RISK) -> Optional[str]:
     """끝난 phase의 브랜치를 target에 merge한다. 했으면 None, 못 했으면 사람이 읽을 이유.
-    리뷰 게이트를 통과한 커밋이고, 그 커밋의 최신 리뷰 결과에 차단 지적이 없고, 위험도가 max_risk 이하일 때만 합친다.
+    리뷰 게이트를 통과한 커밋이고, 그 커밋의 최신 리뷰 결과가 합치려는 범위를 본 것이며 차단 지적이 없고,
+    위험도가 max_risk 이하일 때만 합친다.
     못 합칠 때는 이 폴더에 있던 것(커밋하지 않은 변경, 사람이 하던 merge)을 건드리지 않는다."""
     head = reviewed_tip(root, name, target)
     if not head:
         return (f"리뷰를 통과한 기록이 없다(리뷰 없이 돌았거나, 차단 지적이 남았거나, 통과 뒤에 커밋이 더 붙었다). "
                 f"{worktree}/phases/{name}/review.json을 확인하고 사람이 정한다")
+    # 합치려는 범위는 start..head다.
+    start = _git_out(root, "merge-base", target, head)
+    if not start:
+        return f"feat-{name}가 {target}에서 갈라진 커밋을 찾지 못했다. 저장소 상태를 확인한 뒤 다시 실행한다"
     # 통과 기록은 한 번 남으면 그대로인데, 보관된 결과는 같은 커밋을 다시 리뷰할 때마다 바뀐다. 통과는 기록에서,
     # 위험도는 결과에서 따로 읽으면 차단으로 끝난 최신 리뷰에서 위험도만 가져와 합치게 된다.
     # 그래서 그 커밋의 결과 하나에서 차단 건수와 위험도를 함께 본다(결과가 없으면 아래에서 위험도를 알 수 없어 사람에게 간다).
     result = tip_review(head)
-    left = result.get("blocking")
-    if result and left != 0:
-        count = f"{left}건" if left else "건수를 알 수 없음"
-        return (f"그 커밋의 최신 리뷰 결과가 통과가 아니다(차단 지적 {count}). 통과 기록은 그 전 리뷰가 남긴 것이다. "
-                f"{review.RESULTS_DIR / (head + '.json')}을 확인하고 사람이 정한다")
+    if result:
+        kept = review.RESULTS_DIR / (head + ".json")
+        left = result.get("blocking")
+        if left != 0:
+            count = f"{left}건" if left else "건수를 알 수 없음"
+            return (f"그 커밋의 최신 리뷰 결과가 통과가 아니다(차단 지적 {count}). 통과 기록은 그 전 리뷰가 남긴 것이다. "
+                    f"{kept}을 확인하고 사람이 정한다")
+        # 보관본은 그 커밋의 가장 최근 리뷰 하나뿐이고 어느 범위를 봤는지는 리뷰마다 다르다. 같은 커밋을 더 좁은 범위로
+        # 다시 리뷰하면 그 결과가 phase 전체를 본 결과를 덮는데, 통과 기록은 전체 것이 그대로 남는다. 범위를 보지 않고
+        # 읽으면 뒤쪽 커밋만 본 "차단 0건, 위험도 low"로 전체 리뷰가 critical이던 phase를 합치게 된다.
+        # (차단으로 끝난 결과는 어느 범위를 봤든 고칠 것이 남았다는 뜻이라 위에서 먼저 걸렀다.)
+        seen_from = reviewed_from(root, result, head)
+        if not seen_from:
+            return (f"그 커밋의 리뷰 결과가 어느 범위를 본 것인지 알 수 없다(기준 커밋이 남아 있지 않다). "
+                    f"합치려는 범위({start[:7]}..{head[:7]})를 본 결과인지 {kept}을 확인하고 사람이 정한다")
+        if seen_from != start and not _is_ancestor(root, seen_from, start):
+            return (f"그 커밋의 리뷰 결과는 합치려는 범위와 다른 범위를 본 것이다(리뷰한 범위 {seen_from[:7]}..{head[:7]}, "
+                    f"합치려는 범위 {start[:7]}..{head[:7]}). 차단 건수와 위험도가 이 phase 전체의 것이 아니다. "
+                    f"{kept}을 확인하고 사람이 정한다")
     level, _ = risk_of(result)
     allowed = cfg.AUTO_MERGE_RISK_LEVELS[:cfg.AUTO_MERGE_RISK_LEVELS.index(max_risk) + 1]
     if level not in allowed:
