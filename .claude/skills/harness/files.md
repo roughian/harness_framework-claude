@@ -52,7 +52,7 @@
 - `steps[].usage`: `{attempts, cost_usd, turns, duration_sec, model, effort, limit_wait_sec}`. worker 시도마다 execute.py가 더한다(비용은 claude가 목록가로 계산한 추정값, model·effort는 마지막 시도의 것, `limit_wait_sec`는 사용량 한도에서 기다린 시간으로 기다렸을 때만 있다). 생성 시 넣지 않는다.
 - `limit_wait_sec`: 이 phase가 사용량 한도에서 기다린 시간의 합(step과 리뷰 수정 세션). 기다렸을 때만 있다. 생성 시 넣지 않는다.
 - `review`: `{risk_score, risk_level, blocking, rounds, cost_usd}`. 리뷰 게이트가 끝나면 execute.py가 기록한다(`cost_usd`는 claude 리뷰어의 합, 있을 때만). 생성 시 넣지 않는다.
-- `review_cost_usd`: 리뷰 게이트가 도는 동안의 누적 리뷰 비용. 리뷰가 한 번 돌 때마다 execute.py가 바로 쓰고, 차단 뒤 재실행은 이 값에서 이어 센다. 생성 시 넣지 않는다.
+- `review_cost_usd`: 리뷰 게이트가 도는 동안의 누적 리뷰 비용. 리뷰가 한 번 돌 때마다 execute.py가 바로 쓰고(결과를 내지 못한 리뷰어가 쓴 비용도 더한다), 차단 뒤 재실행은 이 값에서 이어 센다. 생성 시 넣지 않는다.
 
 상태 전이와 자동 기록 필드:
 

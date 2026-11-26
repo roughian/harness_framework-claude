@@ -743,15 +743,17 @@ class StepExecutor:
 
     # --- 리뷰 게이트 ---
 
-    def _run_review(self, out: Path, previous: Optional[dict] = None) -> Optional[dict]:
+    def _run_review(self, out: Path, previous: Optional[dict] = None) -> tuple:
+        """리뷰를 한 번 돌려 (결과, 그 실행이 쓴 비용)을 돌려준다. 리뷰어가 모두 실패하면 결과는 None이다.
+        그때도 실패한 리뷰어가 쓴 비용은 돌려준다(결과가 없어도 쓴 것은 쓴 것이다)."""
         print("\n  ▶ " + ("검증 리뷰(수정분만) 실행 중 ..." if previous else "리뷰 실행 중 ..."))
         try:
             result = review.run_review(self._base_branch, out, config=self._config, previous=previous)
         except review.ReviewError as err:
             print(f"  ✗ {err}")
-            return None
+            return None, self._review_cost({"usage": err.usage})
         print(review.format_summary(result))
-        return result
+        return result, self._review_cost(result)
 
     def _fix_review_findings(self, result: dict):
         prompt = review.build_fix_prompt(result, self._project)
@@ -783,7 +785,7 @@ class StepExecutor:
 
     @staticmethod
     def _review_cost(result: Optional[dict]) -> float:
-        """리뷰 한 번의 비용(목록가 추정). 비용을 알려 주는 리뷰어(claude)의 합이다."""
+        """리뷰 한 번의 비용(목록가 추정). 비용을 알려 주는 리뷰어(claude)의 합이고, 결과를 내지 못한 리뷰어의 것도 들어 있다."""
         return sum(u.get("cost_usd", 0) for u in ((result or {}).get("usage") or {}).values())
 
     def _save_review_cost(self, cost: float) -> float:
@@ -803,15 +805,19 @@ class StepExecutor:
         out = self._phase_dir / "review.json"
         rounds = 0
         previous = self._unresolved_review(out)
-        # 차단 뒤 재실행이면 앞 실행까지 쓴 리뷰 비용에서 이어 센다. 처음부터 다시 하는 리뷰는 0에서 센다.
-        cost = self._read_json(self._index_file).get(self.REVIEW_COST_KEY, 0) if previous else 0
-        result = self._run_review(out, previous=previous)
-        cost = self._save_review_cost(cost + self._review_cost(result))
+        index = self._read_json(self._index_file)
+        # 리뷰 게이트에서 막힌 뒤의 재실행이면 앞 실행까지 쓴 리뷰 비용에서 이어 센다. 남은 지적을 검증하러 왔거나(previous),
+        # 리뷰어가 모두 실패해 결과 없이 막혔던 경우다(최상위 blocked_reason은 _block_phase만 쓰고 _finalize가 지운다).
+        # 그 밖에 처음부터 하는 리뷰는 0에서 센다. 예전에 끝난 리뷰의 비용을 더하지 않는다.
+        is_resumed = previous is not None or "blocked_reason" in index
+        cost = index.get(self.REVIEW_COST_KEY, 0) if is_resumed else 0
+        result, spent = self._run_review(out, previous=previous)
+        cost = self._save_review_cost(cost + spent)
         while result and result["blocking"] and rounds < self.MAX_REVIEW_FIX_ROUNDS:
             rounds += 1
             self._fix_review_findings(result)
-            result = self._run_review(out, previous=result)
-            cost = self._save_review_cost(cost + self._review_cost(result))
+            result, spent = self._run_review(out, previous=result)
+            cost = self._save_review_cost(cost + spent)
         if result is None:
             self._block_phase("review: 모든 리뷰어 실패 — 리뷰어 설정을 확인하거나 --no-review로 실행")
         index = self._read_json(self._index_file)

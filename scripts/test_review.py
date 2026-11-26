@@ -146,7 +146,7 @@ class TestBuildPrompt:
         seen = {}
         def fake_run(reviewers, prompt, timeout, work_dir):
             seen["prompt"] = prompt
-            return {"codex": _result()}, {}
+            return {"codex": _result()}, {}, {}
         monkeypatch.setattr(rv, "_run_reviewers", fake_run)
         config = {"roles": {"reviewers": [CODEX_REVIEWER]}, "timeouts_sec": {"step": 1, "review": 1}}
         rv.run_review("main", tmp_path / "out.json", config=config, head=HEAD_SHA)
@@ -197,7 +197,7 @@ class TestBaseRubric:
 
         def fake_run(reviewers, prompt, timeout, work_dir):
             seen["prompt"] = prompt
-            return {"codex": {**_result(), "resolved": []}}, {}
+            return {"codex": {**_result(), "resolved": []}}, {}, {}
 
         monkeypatch.setattr(rv, "_run_reviewers", fake_run)
         config = {"roles": {"reviewers": [CODEX_REVIEWER]}, "timeouts_sec": {"step": 1, "review": 1}}
@@ -734,6 +734,54 @@ class TestReviewerUsage:
         parsed = rv.parse_raw("claude", json.dumps(envelope))
         assert parsed["findings"][0]["title"] == "bug" and rv.raw_usage("claude", json.dumps(envelope))["turns"] == 3
         assert rv.raw_usage("codex", json.dumps(_result())) is None
+
+    # claude가 결과 형식을 끝내 맞추지 못하고 끝났을 때의 봉투. 리뷰 결과는 없지만 쓴 비용은 적혀 있다.
+    SPENT_WITHOUT_A_RESULT = {"subtype": "error_max_structured_output_retries", "is_error": True,
+                              "total_cost_usd": 2.5, "num_turns": 20, "duration_ms": 60000}
+    SPENT = {"claude": {"cost_usd": 2.5, "turns": 20, "duration_sec": 60}}
+
+    def test_reviewer_whose_result_cannot_be_used_still_counts_what_it_spent(self, tmp_path):
+        # 사용량을 결과 검증 뒤에 모으면, 결과를 내지 못한 리뷰어가 쓴 비용이 0으로 남는다(교차 리뷰 지적).
+        work = tmp_path / "w"
+        work.mkdir()
+        runner, _ = _writer(work, {"claude": self.SPENT_WITHOUT_A_RESULT, "codex": _result()})
+        with patch.object(rv, "run_local", side_effect=runner):
+            merged = rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work)
+        assert merged["reviewers"] == ["codex"] and list(merged["failed"]) == ["claude"]
+        assert merged["usage"] == self.SPENT
+        assert "$2.50" in rv.format_summary(merged)
+
+    def test_reviewer_that_exits_abnormally_still_counts_what_it_spent(self, tmp_path):
+        work = tmp_path / "w"
+        work.mkdir()
+        write, _ = _writer(work, {"claude": self.SPENT_WITHOUT_A_RESULT, "codex": _result()})
+
+        def runner(commands, timeout_sec):
+            write(commands, timeout_sec)
+            return {"claude": "exit 1: error"}
+
+        with patch.object(rv, "run_local", side_effect=runner):
+            merged = rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work)
+        assert merged["failed"] == {"claude": "exit 1: error"} and merged["usage"] == self.SPENT
+
+    def test_cost_is_handed_over_when_every_reviewer_fails(self, tmp_path):
+        # 결과가 하나도 없어 리뷰는 실패로 끝난다. 그래도 부른 쪽(execute.py)이 비용을 더할 수 있게 넘기고,
+        # 따로 돌린 리뷰(pre-push 등)는 결과 파일이 없으니 상태 파일에 남긴다.
+        work = tmp_path / "w"
+        work.mkdir()
+        runner, _ = _writer(work, {"claude": self.SPENT_WITHOUT_A_RESULT})
+        with patch.object(rv, "run_local", side_effect=runner), pytest.raises(rv.ReviewError) as failure:
+            rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work)
+        assert failure.value.usage == self.SPENT
+        status = json.loads(rv.STATUS_FILE.read_text())
+        assert (status["state"], status["usage"]) == ("failed", self.SPENT)
+
+    def test_failure_that_spent_nothing_carries_no_usage(self, tmp_path):
+        assert rv.ReviewError("git diff 실패").usage == {}
+        work = tmp_path / "w"
+        with patch.object(rv, "run_local", return_value={}), pytest.raises(rv.ReviewError) as failure:
+            rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work)
+        assert failure.value.usage == {} and "usage" not in json.loads(rv.STATUS_FILE.read_text())
 
 
 class TestFixPrompt:

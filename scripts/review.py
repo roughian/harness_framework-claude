@@ -96,7 +96,12 @@ EXIT_ALL_FAILED = 1
 
 
 class ReviewError(Exception):
-    """모든 리뷰어가 실패해 결과를 만들 수 없음."""
+    """모든 리뷰어가 실패해 결과를 만들 수 없음. usage는 실패한 리뷰어들이 그때까지 쓴 사용량이다(merge의 usage와 같은 모양).
+    결과가 없어도 쓴 비용은 쓴 것이라, 부른 쪽이 더할 수 있게 넘긴다."""
+
+    def __init__(self, message: str, usage: Optional[dict] = None):
+        super().__init__(message)
+        self.usage = usage or {}
 
 
 def risk_level(score: int) -> str:
@@ -492,11 +497,11 @@ def _is_blocking(finding: dict) -> bool:
     return finding["priority"] == 0 or finding.get("confirmed", True) or is_agreed
 
 
-def merge(results: dict, failed: dict) -> dict:
+def merge(results: dict, failed: dict, usage: Optional[dict] = None) -> dict:
+    """usage는 리뷰어별 사용량이다(_collect). 결과를 내지 못한 리뷰어(failed)의 것도 들어 있다."""
     riskiest = max(results.values(), key=lambda r: r["risk"]["score"])
     findings = _merge_findings(results)
     is_incorrect = any(r["verdict"] == "patch is incorrect" for r in results.values())
-    usage = {name: r["_usage"] for name, r in results.items() if r.get("_usage")}
     return {
         "reviewers": list(results),
         "failed": failed,
@@ -510,21 +515,24 @@ def merge(results: dict, failed: dict) -> dict:
 
 
 def _collect(raw_files: dict, reviewers: dict, runner_errors: dict) -> tuple:
-    results, failed = {}, {}
+    """리뷰어별 raw 출력을 읽어 (results, failed, usage)를 돌려준다.
+    사용량은 결과를 쓸 수 있는지 보기 전에 따로 모은다. 비정상 종료나 틀린 형식으로 실패한 리뷰어도 쓴 비용은 쓴 것이다.
+    출력을 남기지 못하고 끝난 리뷰어(시간 초과로 끊김)는 사용량을 알 수 없어 들어가지 않는다."""
+    results, failed, usage = {}, {}, {}
     for name, raw in raw_files.items():
-        if name in runner_errors:
-            failed[name] = runner_errors[name]
-            continue
         try:
             cli, text = reviewers[name]["cli"], raw.read_text(encoding="utf-8")
-            results[name] = parse_raw(cli, text)
+            spent = raw_usage(cli, text)
+            if spent:
+                usage[name] = spent
+            if name not in runner_errors:
+                results[name] = parse_raw(cli, text)
         except (OSError, ValueError, KeyError, AttributeError) as err:
             failed[name] = f"결과 파싱 실패: {err}"
-            continue
-        usage = raw_usage(cli, text)
-        if usage:
-            results[name]["_usage"] = usage
-    return results, failed
+        # 실행이 실패한 리뷰어는 출력이 있어도 결과로 쓰지 않는다(위에서 사용량만 읽었다).
+        if name in runner_errors:
+            failed[name] = runner_errors[name]
+    return results, failed, usage
 
 
 # ---------- 상태·캐시 ----------
@@ -628,7 +636,7 @@ def carry_unresolved(merged: dict, previous: dict, results: dict) -> dict:
 
 
 def _run_reviewers(reviewers: dict, prompt: str, timeout_sec: int, work_dir: Optional[Path]) -> tuple:
-    """리뷰어들을 돌려 (results, failed)를 돌려준다.
+    """리뷰어들을 돌려 (results, failed, usage)를 돌려준다(_collect).
 
     work_dir를 주지 않으면 실행마다 새 폴더를 만들고 끝나면 지운다.
     동시에 도는 리뷰(백그라운드 push 등)가 서로의 파일을 덮지 않게 하기 위해서다.
@@ -672,16 +680,17 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
         prompt = build_prompt(base, head=head, intent=tuple(commit_subjects(base, head)),
                               lessons=tuple(review_lessons(base, head)), rubric=rubric)
     started = _clock()
-    results, failed = _run_reviewers(reviewers, prompt, config["timeouts_sec"]["review"], work_dir)
+    results, failed, usage = _run_reviewers(reviewers, prompt, config["timeouts_sec"]["review"], work_dir)
     # 리뷰어들이 함께 도는 동안의 실제 시간(가장 느린 리뷰어의 시간). 리뷰가 느릴 때 먼저 볼 숫자다.
     duration = int(_clock() - started)
     if not results:
-        write_status({**status, "state": "failed", "finished_at": _now()})
-        raise ReviewError(f"모든 리뷰어 실패: {failed}")
+        # 결과 파일을 남기지 않는 끝이라, 쓴 사용량은 상태 파일과 예외에 실어 둔다.
+        write_status({**status, "state": "failed", "finished_at": _now(), **({"usage": usage} if usage else {})})
+        raise ReviewError(f"모든 리뷰어 실패: {failed}", usage=usage)
 
     round_no = previous.get("round", 0) + 1 if previous else 0
     merged = {"base": base, "head": reviewed_head, "mode": mode, "round": round_no, "duration_sec": duration,
-              **merge(results, failed)}
+              **merge(results, failed, usage)}
     if previous:
         merged = carry_unresolved(merged, previous, results)
         if previous["risk"]["score"] > merged["risk"]["score"]:

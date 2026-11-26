@@ -702,6 +702,19 @@ class TestReviewPhase:
             executor._review_phase()
         assert json.loads(executor._index_file.read_text())["review_cost_usd"] == 1.0
 
+    def test_cost_of_a_review_in_which_every_reviewer_failed_is_kept(self, executor, git_log):
+        # 리뷰어가 모두 실패하면 결과는 없어도 그 실행이 쓴 비용은 있다(결과 형식을 끝내 못 맞춘 claude 등).
+        # 그 비용을 남기고, 리뷰어를 고친 뒤 다시 실행한 리뷰는 거기서 이어 센다(교차 리뷰 지적).
+        spent = {"claude": {"cost_usd": 2.5, "turns": 20, "duration_sec": 60}}
+        with patch.object(ex.review, "run_review", side_effect=ex.review.ReviewError("all failed", usage=spent)), \
+             pytest.raises(SystemExit):
+            executor._review_phase()
+        assert json.loads(executor._index_file.read_text())["review_cost_usd"] == 2.5
+
+        with patch.object(ex.review, "run_review", return_value=self._costing(_merged(), 0.5)):
+            executor._review_phase()   # 다시 실행: 남은 리뷰 결과가 없으니 처음부터 리뷰한다
+        assert json.loads(executor._index_file.read_text())["review"]["cost_usd"] == 3.0
+
     def test_review_without_cost_leaves_no_cost_record(self, executor, git_log):
         # 비용을 알려 주지 않는 리뷰어(codex)만 돌았으면 0을 적지 않는다. 예전 리뷰의 누적값도 남기지 않는다.
         self._stored_review(executor, blocking=0, cost=3.0)
