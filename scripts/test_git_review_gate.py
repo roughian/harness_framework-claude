@@ -121,6 +121,14 @@ def test_review_by_hand_on_a_base_that_has_moved_is_not_the_same_range():
     assert "--previous" not in review
 
 
+def test_blocked_review_that_kept_only_a_branch_name_is_not_continued():
+    # 이름만 남은 결과는 그 이름이 첫 리뷰 때 가리킨 커밋을 알 수 없다. 이어받지 않고 처음부터 리뷰한다
+    # (review.py도 그런 결과로는 검증 리뷰를 돌리지 않는다).
+    gate.review.DEFAULT_OUT.write_text(json.dumps({"base": "main", "head": "9" * 40, "blocking": 2}))
+    with patch("subprocess.run", side_effect=_fake_run()[0]):
+        assert gate._previous_review("main", LOCAL) is None
+
+
 def _blocked_previous(round_no):
     finding = {"priority": 1, "confirmed": True, "pre_existing": False, "file": "a.py", "line_start": 3,
                "title": "race in cache"}

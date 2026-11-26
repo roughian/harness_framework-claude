@@ -65,6 +65,8 @@ LESSON_KEYS = re.compile(r"\[키:\s*([^\]]+)\]\s*$")
 MAX_INTENT_COMMITS = 20
 # 첫 리뷰에 --base를 주지 않았을 때의 기준.
 DEFAULT_BASE = "main"
+# 커밋 SHA 전체(SHA-1 저장소는 40자, SHA-256 저장소는 64자). 줄인 SHA는 브랜치 이름과 가릴 수 없어 치지 않는다.
+FULL_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 BLOCKING_MAX_PRIORITY = 1
 # 확인되지 않은 P1도 이만큼의 리뷰어가 같은 자리를 같은 등급으로 지적하면 차단한다(자리로만 판정한다: _share_agreement).
@@ -173,14 +175,23 @@ def base_rubric(base: str) -> Optional[str]:
         return None
 
 
+def has_base_commit(previous: dict) -> bool:
+    """이전 리뷰 결과에 그 리뷰가 기준으로 삼은 커밋이 남아 있는가: base_commit이 있거나, base 자체가 커밋 SHA다
+    (pre-push 게이트는 base_commit을 남기기 전에도 SHA를 넘겼다). 이것이 참일 때만 그 결과를 검증 리뷰로 이어받는다.
+    브랜치 이름만 남은 결과는 그 이름을 지금 다시 풀 수밖에 없는데, 브랜치가 움직였으면 첫 리뷰와 다른 커밋의 기준으로
+    판정하고 그 커밋부터를 통과로 기록한다. 원래 커밋은 되살릴 수 없으므로 그런 결과는 처음부터 다시 리뷰한다."""
+    return bool(previous.get("base_commit")) or bool(FULL_SHA.fullmatch(str(previous.get("base") or "")))
+
+
 def previous_base(previous: dict) -> str:
     """이전 리뷰가 기준으로 삼은 커밋. 검증 리뷰는 기준을 이 값 하나에서 가져온다(REVIEW.md를 읽는 커밋, 프롬프트에 적는
     출처, 통과로 기록하는 범위). 부를 때 받은 base를 쓰면 이전 리뷰와 다른 기준으로 판정하고, 이전 리뷰가 보지 않은
-    범위까지 통과로 기록한다. base_commit이 없는 옛 결과는 그때 받은 base(브랜치 이름일 수 있다)로 돈다."""
-    base = previous.get("base_commit") or previous.get("base")
-    if not base:
-        raise ReviewError("이전 리뷰 결과에 base가 없어 검증 리뷰의 기준을 정할 수 없다")
-    return base
+    범위까지 통과로 기록한다. 그 커밋이 남아 있지 않은 결과(has_base_commit)는 이어받을 수 없어 ReviewError다."""
+    if not has_base_commit(previous):
+        raise ReviewError(f"이전 리뷰 결과에 기준 커밋이 남아 있지 않다(base_commit 없음, base={previous.get('base')!r}). "
+                          "브랜치 이름을 지금 다시 풀면 그 사이 브랜치가 움직였을 때 첫 리뷰와 다른 기준으로 판정하므로 "
+                          "이어받지 않는다. --previous 없이 처음부터 리뷰한다")
+    return previous.get("base_commit") or previous["base"]
 
 
 def rubric_section(base: str, rubric: Optional[str]) -> str:
@@ -883,11 +894,12 @@ def format_summary(merged: dict) -> str:
     return "\n".join(lines)
 
 
-def _require_previous_base(base: str, previous: dict) -> None:
-    """검증 리뷰에 따로 준 --base가 이전 리뷰의 기준과 같은 커밋인지 확인한다. 다르면 ReviewError.
+def _require_previous_base(base: Optional[str], previous: dict) -> None:
+    """검증 리뷰를 이전 리뷰의 기준으로 돌릴 수 있는지 리뷰어를 띄우기 전에 확인한다. 아니면 ReviewError.
+    이전 결과에 기준 커밋이 남아 있어야 하고(previous_base), 따로 준 --base는 그 커밋과 같아야 한다.
     검증 리뷰는 이전 리뷰의 기준으로만 돈다. 다른 base를 조용히 버리면 부른 사람은 자기가 준 기준으로 판정됐다고 믿는다."""
     expected = previous_base(previous)
-    if resolve_commit(base) != resolve_commit(expected):
+    if base and resolve_commit(base) != resolve_commit(expected):
         raise ReviewError(f"--base({base})가 이전 리뷰의 기준({expected})과 다른 커밋이다. 검증 리뷰는 이전 리뷰의 기준으로만 "
                           "돈다. --base를 빼고 다시 실행하거나, 기준을 바꾸려면 --previous 없이 처음부터 리뷰한다")
 
@@ -904,7 +916,7 @@ def main():
     only = args.reviewers.split(",") if args.reviewers else None
     previous = json.loads(args.previous.read_text(encoding="utf-8")) if args.previous else None
     try:
-        if previous and args.base:
+        if previous:
             _require_previous_base(args.base, previous)
         merged = run_review(args.base or DEFAULT_BASE, args.out, only=only, head=args.head, previous=previous)
     except (ReviewError, cfg.ConfigError) as err:

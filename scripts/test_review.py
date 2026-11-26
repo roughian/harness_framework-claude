@@ -232,7 +232,7 @@ class TestBaseRubric:
 
     @pytest.mark.parametrize("previous", [None, "blocked"])
     def test_run_review_gives_reviewers_the_base_rubric(self, tmp_path, monkeypatch, previous):
-        monkeypatch.setattr(rv, "resolve_commit", lambda ref: {"main": "1" * 40}.get(ref, HEAD_SHA))
+        monkeypatch.setattr(rv, "resolve_commit", lambda ref: {"main": "1" * 40, "1" * 40: "1" * 40}.get(ref, HEAD_SHA))
         monkeypatch.setattr(rv, "base_rubric", lambda base: f"# REVIEW at {base}\n- 기준 규칙 A\n")
         seen = {}
 
@@ -243,7 +243,7 @@ class TestBaseRubric:
         monkeypatch.setattr(rv, "_run_reviewers", fake_run)
         config = {"roles": {"reviewers": [CODEX_REVIEWER]}, "timeouts_sec": {"step": 1, "review": 1}}
         if previous:
-            previous = {"base": "main", "head": "a" * 40,
+            previous = {"base": "main", "base_commit": "1" * 40, "head": "a" * 40,
                         **rv.merge({"codex": _result([_finding(priority=1)])}, failed={})}
         rv.run_review("main", tmp_path / "out.json", config=config, head=HEAD_SHA, previous=previous)
         assert f"# REVIEW at {'1' * 40}" in seen["prompt"] and "기준 규칙 A" in seen["prompt"]
@@ -1025,7 +1025,7 @@ class TestVerifyReview:
 
     def _previous(self):
         merged = rv.merge({"codex": _result([_finding(priority=1, title="race in cache")], score=40)}, failed={})
-        return {"base": "main", "head": "a" * 40, **merged}
+        return {"base": "main", "base_commit": "1" * 40, "head": "a" * 40, **merged}
 
     def test_prompt_has_previous_findings_and_fix_diff_only(self):
         prompt = rv.build_verify_prompt(self._previous())
@@ -1126,6 +1126,7 @@ class TestReviewBase:
         def run(base, previous=None):
             result = rv.run_review(base, tmp_path / "out.json", config=self.CONFIG, head=HEAD_SHA, previous=previous)
             return result, seen["prompt"]
+        run.prompts = seen  # 리뷰어가 한 번도 돌지 않았으면 비어 있다
         return run
 
     @staticmethod
@@ -1153,15 +1154,37 @@ class TestReviewBase:
         assert rv.is_passed(f"fork-point-of-{self.FEAT_BASE}", HEAD_SHA)
         assert not rv.is_passed(f"fork-point-of-{self.MAIN}", HEAD_SHA)
 
-    def test_result_written_before_the_commit_was_recorded_goes_by_its_base(self, run):
-        # base_commit이 없는 옛 결과는 그때 받은 base가 지금 가리키는 커밋으로 돌고, 그 커밋을 남겨 다음 검증이 잇는다.
-        result, prompt = run("main", self._blocked(base="feat-base"))
+    def test_older_result_whose_base_is_a_commit_is_continued_by_that_commit(self, run):
+        # base_commit을 남기기 전의 결과라도 base가 커밋 SHA면(pre-push 게이트는 처음부터 SHA를 넘겼다) 기준이 움직이지 않는다.
+        result, prompt = run("main", self._blocked(base=self.FEAT_BASE))
         assert f"# REVIEW read at {self.FEAT_BASE}" in prompt
-        assert (result["base"], result["base_commit"]) == ("feat-base", self.FEAT_BASE)
+        assert (result["base"], result["base_commit"]) == (self.FEAT_BASE, self.FEAT_BASE)
+
+    def test_result_that_kept_only_a_branch_name_is_not_continued(self, run):
+        # 이름만 남은 결과는 그 이름을 지금 다시 풀 수밖에 없다. 브랜치가 움직였으면 첫 리뷰와 다른 커밋의 기준으로 판정하고
+        # 그 커밋을 기준으로 통과까지 기록한다. 원래 커밋을 되살릴 수 없으니 이어받지 않고, 리뷰어를 돌리기 전에 끝낸다.
+        with pytest.raises(rv.ReviewError, match="처음부터"):
+            run("main", self._blocked(base="feat-base"))
+        assert run.prompts == {}
 
     def test_previous_result_without_any_base_is_an_error(self, run):
         with pytest.raises(rv.ReviewError, match="base"):
             run("main", self._blocked())
+        assert run.prompts == {}
+
+    @pytest.mark.parametrize("previous,expected", [
+        ({"base": "main", "base_commit": "1" * 40}, True),
+        ({"base": "c" * 40}, True),               # 게이트가 남긴 옛 결과: base가 곧 커밋이다
+        ({"base": "c" * 64}, True),               # SHA-256 저장소의 커밋
+        ({"base": "main"}, False),
+        ({"base": "feat/1c3b"}, False),
+        ({"base": "c0ffee1"}, False),             # 줄인 SHA는 브랜치 이름과 가릴 수 없다
+        ({"base": "main", "base_commit": ""}, False),
+        ({"base": None}, False),
+        ({}, False),
+    ])
+    def test_result_can_be_continued_only_when_it_kept_a_commit(self, previous, expected):
+        assert rv.has_base_commit(previous) is expected
 
     def test_verify_prompt_names_the_commit_the_rubric_was_read_from(self):
         prompt = rv.build_verify_prompt(self._blocked(base="feat-base", base_commit=self.FEAT_BASE), rubric="# R\n")
@@ -1214,6 +1237,14 @@ class TestCommandLine:
         assert code == rv.EXIT_ALL_FAILED and not run_review.called
         err = capsys.readouterr().err
         assert "main" in err and self.FEAT_BASE in err
+
+    @pytest.mark.parametrize("base_args", [[], ["--base", "feat-base"], ["--base", FEAT_BASE]])
+    def test_result_that_kept_only_a_branch_name_is_refused_before_any_reviewer_runs(self, tmp_path, run_review, previous,
+                                                                                    capsys, base_args):
+        # --base를 같은 이름으로 다시 줘도 마찬가지다. 그 이름이 첫 리뷰 때 어느 커밋이었는지는 알 수 없다.
+        code = self._exit_code(tmp_path, *base_args, "--previous", previous(base="feat-base"))
+        assert code == rv.EXIT_ALL_FAILED and not run_review.called
+        assert "처음부터" in capsys.readouterr().err
 
     @pytest.mark.parametrize("recorded", [
         {"base": FEAT_BASE, "base_commit": FEAT_BASE},  # pre-push 게이트: 같은 커밋을 --base로도 넘긴다
