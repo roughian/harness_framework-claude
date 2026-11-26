@@ -17,9 +17,11 @@ EXECUTE_COMMAND = re.compile(r"(^|[/\s])execute\.py(\s|$)")
 def marker_path(worktree: Path, phase: str) -> Optional[Path]:
     """표시 파일 경로. worktree마다 git 폴더가 달라 서로 겹치지 않는다. git 저장소가 아니거나 폴더가 없으면 None
     (폴더만 지운 worktree는 `git worktree prune` 전까지 목록에 남는다)."""
-    if not Path(worktree).is_dir():
+    try:
+        r = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=worktree, capture_output=True, text=True)
+    except OSError:
+        # 폴더가 없다. 있는지 먼저 보고 들어가면 그 사이에 지워진 폴더에서 예외가 난다. 해 보고 없으면 없는 것이다.
         return None
-    r = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=worktree, capture_output=True, text=True)
     if r.returncode != 0 or not r.stdout.strip():
         return None
     return Path(r.stdout.strip()) / f"harness-run-{phase}.pid"
@@ -40,9 +42,14 @@ def clear(worktree: Path, phase: str) -> None:
 def is_running(worktree: Path, phase: str) -> bool:
     """그 작업 폴더에서 이 phase의 execute.py가 지금 돌고 있는가."""
     path = marker_path(worktree, phase)
-    if not path or not path.exists():
+    if not path:
         return False
-    pid = path.read_text().strip()
+    try:
+        pid = path.read_text().strip()
+    except OSError:
+        # 표시가 없다. execute.py는 끝나면서 표시를 지우므로, 있는지 본 뒤에 읽으면 그 사이에 지워질 수 있다.
+        # 그 예외가 올라가면 이 phase 하나의 정상 종료가 --watch 전체를 끝낸다. 읽는 순간 없으면 끝난 것이다.
+        return False
     if not pid.isdigit():
         return False
     r = subprocess.run(["ps", "-p", pid, "-o", "command="], capture_output=True, text=True)
