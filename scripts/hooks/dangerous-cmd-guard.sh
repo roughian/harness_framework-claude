@@ -5,6 +5,7 @@
 #   - git --no-verify, HARNESS_SKIP_GIT_REVIEW= (리뷰 훅 건너뛰기. 받아들이지 않을 지적은 사람이 자기 터미널에서 정한다)
 # 한 가지 철자가 아니라 옵션의 뜻으로 판정한다(-rf, -fr, -r -f, -Rf, --recursive --force는 같은 명령이다).
 # 따옴표는 해석하지 않으므로 문자열 안의 명령도 막는다(bash -c, xargs, find -exec를 놓치지 않기 위해서다).
+# 따옴표를 보는 곳은 git의 하위 명령을 찾을 때뿐이다(git_subcommand): 전역 옵션의 인자가 어디서 끝나는지 알아야 한다.
 # 로컬 게이트는 실수 방지용이다. 셸을 가진 행위자의 의도적 우회는 막지 않는다(AI Review 상태 체크는 표시용).
 # 판정할 수 없을 때(jq 없음)는 통과가 아니라 차단으로 끝낸다(exit 2 + stderr). 빈 값으로 통과시키면 가드가 꺼진 채 아무도 모른다.
 
@@ -34,24 +35,47 @@ options() {
 is_recursive() { options "$1" | grep -qE -e '^(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)$'; }
 is_forced() { options "$1" | grep -qE -e '^(-[a-zA-Z]*f[a-zA-Z]*|--force.*)$'; }
 
-# git_subcommand <호출부>: git 뒤의 전역 옵션(-C <경로>, -c <설정>)을 건너뛴 첫 단어.
+# 셸 낱말 하나의 모양. 따옴표로 묶인 구간("…", '…'), 역슬래시로 이은 글자(\ ), 명령 치환($(…), `…`)까지 한 낱말로 읽는다.
+# 값을 풀거나 실행하지 않고 인자가 어디서 끝나는지만 본다. 공백으로만 나누면 공백이 든 경로의 뒷부분이 다음 낱말로 읽힌다.
+SHELL_WORD='^[[:space:]]*(("([^"\\]|\\.)*"|'\''[^'\'']*'\''|\\.|\$\([^()]*\)|`[^`]*`|[^[:space:]"'\''\\()`])+)'
+
+# git_subcommand <호출부>: git 뒤의 전역 옵션과 그 인자(-C <경로>, -c <설정>, --git-dir <경로> …)를 건너뛴 첫 낱말.
+# 하위 명령에 닿기 전에 낱말이 끝나는 곳을 알 수 없으면 ?를 낸다: 따옴표가 호출부 안에서 닫히지 않았거나
+# (문자열 안의 ; & | 에서 호출부가 끊긴다) 명령 치환이 겹쳐 있다.
 git_subcommand() {
-  local word skip_next=""
-  set -f  # 단어로 나눌 때 * 같은 글자가 파일 이름으로 풀리지 않게
-  set -- $1
-  set +f
-  shift
-  for word in "$@"; do
+  local rest="${1#*git}" word skip_next=""
+  while [[ $rest =~ $SHELL_WORD ]]; do
+    word=${BASH_REMATCH[1]}
+    rest=${rest:${#BASH_REMATCH[0]}}
+    if [ -z "$skip_next" ] && [ "${word#-}" = "$word" ]; then
+      # 따옴표를 붙여 적은 하위 명령("reset", \reset)도 같은 명령이다.
+      printf '%s' "$word" | tr -d "\"'\\\\"
+      return
+    fi
+    # 옵션이나 그 인자다. 바로 뒤가 공백이 아니면 낱말이 거기서 끝난 것이 아니다.
+    case "${rest:0:1}" in
+      ''|[[:space:]]) ;;
+      ')'|'`') return ;;  # 호출부를 감싼 괄호·백틱이 닫혔다. 하위 명령 없이 끝난 호출이다($(git --version)).
+      *) printf '?'; return ;;  # 읽지 못한 따옴표·괄호 앞에서 멈췄다.
+    esac
     if [ -n "$skip_next" ]; then
       skip_next=""
       continue
     fi
     case "$word" in
-      -C|-c) skip_next=1 ;;
-      -*) ;;
-      *) printf '%s' "$word"; return ;;
+      -C|-c|--git-dir|--work-tree|--namespace|--config-env|--attr-source) skip_next=1 ;;
     esac
   done
+  # 낱말로 읽지 못한 글자가 남았다. 닫는 괄호·백틱이면 호출이 끝난 것이고, 그 밖에는 닫히지 않은 따옴표나 겹친 치환이다.
+  case "${rest#"${rest%%[![:space:]]*}"}" in
+    ''|')'*|'`'*) ;;
+    *) printf '?' ;;
+  esac
+}
+
+# has_word <낱말|낱말>: 명령 전체에 그 낱말이 따로 떨어져 있는가(다른 낱말이나 경로의 한 조각이 아닌).
+has_word() {
+  printf '%s\n' "$COMMAND" | grep -qE "(^|[^[:alnum:]_./-])($1)([^[:alnum:]_./-]|\$)"
 }
 
 is_dangerous() {
@@ -68,6 +92,15 @@ is_dangerous() {
     case "$(git_subcommand "$call")" in
       push|clean) is_forced "$call" && return 0 ;;
       reset) options "$call" | grep -qx -e '--hard' && return 0 ;;
+      '?')
+        # 하위 명령을 알 수 없다. 통과시키지 않고 명령 전체에서 찾는다(다른 명령의 옵션에 걸릴 수 있어도 놓치는 것보다 낫다).
+        if has_word 'push|clean' && is_forced "$COMMAND"; then
+          return 0
+        fi
+        if has_word 'reset' && options "$COMMAND" | grep -qx -e '--hard'; then
+          return 0
+        fi
+        ;;
     esac
   done < <(calls git)
   return 1
