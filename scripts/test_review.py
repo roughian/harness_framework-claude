@@ -1361,13 +1361,6 @@ class TestStatusAndCache:
         self._review(tmp_path, [])
         assert rv.is_passed("b" * 40, HEAD_SHA)
 
-    def test_taking_a_pass_back_leaves_other_commits_alone(self):
-        other = "e" * 40
-        rv.record_passed("b" * 40, HEAD_SHA)
-        rv.record_passed("b" * 40, other)
-        rv.revoke_passed("b" * 40, HEAD_SHA)
-        assert not rv.is_passed("b" * 40, HEAD_SHA) and rv.is_passed("b" * 40, other)
-
     def test_blocked_review_of_uncommitted_changes_leaves_the_commits_pass(self, tmp_path, monkeypatch):
         # 커밋되지 않은 변경이 섞인 리뷰는 그 커밋의 결과가 아니다. 그 커밋의 통과 기록도 건드리지 않는다.
         rv.record_passed("b" * 40, HEAD_SHA)
@@ -1395,12 +1388,13 @@ class TestStatusAndCache:
         replace = os.replace
 
         def replace_while_another_review_records(src, dst):
-            recording.start()
-            recording.join(timeout=0.5)  # 함께 쓰는 것을 막지 않으면 여기서 덧붙이고, 아래 바꿔치기가 그 줄을 지운다
+            if Path(dst) == rv.PASSED_FILE:
+                recording.start()
+                recording.join(timeout=0.5)  # 함께 쓰는 것을 막지 않으면 여기서 덧붙이고, 아래 바꿔치기가 그 줄을 지운다
             replace(src, dst)
 
         monkeypatch.setattr(rv.os, "replace", replace_while_another_review_records)
-        rv.revoke_passed("b" * 40, HEAD_SHA)
+        rv.keep_result({"blocking": 1}, "b" * 40, HEAD_SHA)
         recording.join()
         assert rv.is_passed("b" * 40, other) and not rv.is_passed("b" * 40, HEAD_SHA)
 
@@ -1453,6 +1447,27 @@ class TestStatusAndCache:
         rv.keep_result({"blocking": 2}, "b" * 40, HEAD_SHA)
         assert rv.load_result(HEAD_SHA) == {"blocking": 2}
         assert not rv.is_passed("b" * 40, HEAD_SHA) and rv.is_passed("b" * 40, other)
+
+    def test_pass_record_and_kept_result_never_disagree_towards_passing(self, monkeypatch):
+        # 통과 기록을 읽는 쪽(pre-push)은 잠그지 않는다. 도중의 상태를 봐도 '결과는 차단인데 통과 기록이 있는' 순간이 없게,
+        # 차단 결과는 기록부터 지운 뒤에 보관하고 통과 결과는 보관한 뒤에 기록한다.
+        rv.record_passed("b" * 40, HEAD_SHA)
+        archive, add, seen = rv.archive_result, rv._add_record, []
+
+        def archive_and_look(result, head):
+            seen.append(("기록", rv.is_passed("b" * 40, head)))
+            archive(result, head)
+
+        def add_and_look(base, head, patch_id):
+            seen.append(("결과", rv.load_result(head)["blocking"]))
+            add(base, head, patch_id)
+
+        monkeypatch.setattr(rv, "archive_result", archive_and_look)
+        monkeypatch.setattr(rv, "_add_record", add_and_look)
+        rv.keep_result({"blocking": 1}, "b" * 40, HEAD_SHA)
+        rv.keep_result({"blocking": 0}, "b" * 40, HEAD_SHA)
+        # 차단 결과를 보관하는 순간에는 통과 기록이 이미 없고, 통과를 기록하는 순간에는 통과 결과가 이미 보관돼 있다.
+        assert seen == [("기록", False), ("기록", False), ("결과", 0)]
 
     def test_keeping_a_passing_result_records_the_range_it_was_given(self):
         rv.keep_result({"blocking": 0}, "b" * 40, HEAD_SHA)
@@ -1589,7 +1604,7 @@ class TestPassedSurvivesRebase:
         new_base = self._commit(git, tmp_path, "unrelated.py", "y = 2\n")
         rebased = self._commit(git, tmp_path, "f.py", "x = 1\n")
         assert rv.is_passed(new_base, rebased)
-        rv.revoke_passed(new_base, rebased)
+        rv.keep_result({"blocking": 1}, new_base, rebased)
         assert not rv.is_passed(new_base, rebased)
 
     def test_changed_diff_after_rebase_is_not_passed(self, tmp_path, monkeypatch):

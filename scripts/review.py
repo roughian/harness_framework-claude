@@ -722,36 +722,31 @@ def record_passed(base: str, head: str):
         _add_record(base, head, patch_id)
 
 
-def revoke_passed(base: str, head: str):
-    """head의 통과 기록을 지운다. 통과했던 커밋을 다시 리뷰해 차단으로 끝났으면 예전 통과는 더는 그 커밋의 결과가 아니다.
-    남겨 두면 통과 기록만 보는 쪽(run_phases의 merge, pre-push)이 보관된 결과는 차단인 커밋을 통과로 믿는다.
-    head가 같은 줄과, base..head와 변경 내용(patch-id)이 같은 줄을 지운다. 뒤의 것은 rebase 전 커밋의 기록이고,
-    남으면 같은 diff라는 이유로 다시 통과가 된다. base가 비었으면(범위의 시작을 모름) head가 같은 줄만 지운다."""
-    if not PASSED_FILE.exists():
-        return
-    patch_id = range_patch_id(base, head) if base else ""
-    with _passed_file_locked():
-        _drop_records(head, patch_id)
-
-
 def keep_result(result: dict, range_start: str, head: str) -> None:
     """result를 head의 리뷰 결과로 보관하고 통과 기록을 그 결과에 맞춘다. 차단 지적이 0건이면 range_start..head를
     통과로 남기고, 아니면 head의 통과 기록을 지운다(차단 건수가 없는 결과도 통과로 치지 않는다).
+    통과했던 커밋을 다시 리뷰해 차단으로 끝났으면 예전 통과는 더는 그 커밋의 결과가 아니다. 남겨 두면 통과 기록만 보는 쪽
+    (pre-push, run_phases의 merge)이 보관된 결과는 차단인 커밋을 통과로 믿는다. 지우는 것은 head가 같은 줄과
+    range_start..head와 변경 내용(patch-id)이 같은 줄이다. 뒤의 것은 rebase 전 커밋의 기록이고, 남으면 같은 diff라는
+    이유로 다시 통과가 된다.
 
     보관과 기록 갱신은 통과 기록 파일의 잠금 하나 안에서 한다. 따로 하면 같은 커밋의 두 리뷰가 엇갈려 끝날 때 보관본과
     통과 기록이 서로 다른 리뷰의 것이 된다: 차단 리뷰가 결과를 보관하고 기록을 지우기 전에 다른 리뷰가 통과로 끝나면,
     보관본은 통과인데 통과 기록이 없다(순서가 반대면 차단 결과에 통과 기록이 남는다). 잠금 안에서는 git을 부르지 않는다.
+    읽는 쪽은 잠그지 않으므로, 도중의 상태를 봐도 '결과는 차단인데 통과 기록이 있는' 순간이 없게 순서를 둔다:
+    차단 결과는 기록부터 지운 뒤에 보관하고, 통과 결과는 보관한 뒤에 기록한다.
 
     range_start가 비었으면(범위의 시작을 모름) 통과는 기록하지 않는다. 어디서부터 봤는지 모르는 통과를 남기면 리뷰가
     보지 않은 범위까지 통과가 된다. 차단일 때는 head가 같은 줄만 지운다."""
     patch_id = range_patch_id(range_start, head) if range_start else ""
-    is_pass = result.get("blocking") == 0
     with _passed_file_locked():
-        archive_result(result, head)
-        if not is_pass:
+        if result.get("blocking") == 0:
+            archive_result(result, head)
+            if range_start:
+                _add_record(range_start, head, patch_id)
+        else:
             _drop_records(head, patch_id)
-        elif range_start:
-            _add_record(range_start, head, patch_id)
+            archive_result(result, head)
 
 
 # ---------- 실행 ----------
