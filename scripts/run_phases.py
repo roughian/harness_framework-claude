@@ -15,6 +15,8 @@
 
 worktree는 커밋된 내용으로 만들어진다. phases/ 파일이 커밋되지 않았으면 그 phase는 띄우지 않고 실패로 끝난다.
 git이 무시하는 로컬 파일(.env 등)은 .worktreeinclude에 적힌 것만 새 worktree로 복사한다.
+worktree에서도 무시되는 파일만 복사한다. 무시 규칙이 커밋되지 않았거나 worktree에서는 추적 중인 파일은
+복사하면 그 phase의 커밋에 실리므로 복사하지 않고 알린다.
 
 Usage:
     python3 scripts/run_phases.py [--watch] [--dry-run]
@@ -307,11 +309,26 @@ def _pin_review_base(index_file: Path, start: str) -> None:
     index_file.write_text(json.dumps(index, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def _ignored_in(folder: Path, paths: list) -> list:
+    """paths 가운데 그 작업 폴더에서 git이 무시하는 것(받은 순서대로). 그 폴더에 아직 없는 경로도 무시 규칙으로 판정한다.
+    추적 중인 경로는 규칙에 맞아도 들어가지 않는다(git check-ignore는 추적 파일을 무시되는 것으로 내지 않는다)."""
+    if not paths:
+        return []
+    r = subprocess.run(["git", "check-ignore", "-z", "--stdin"], cwd=folder, input="\0".join(paths) + "\0",
+                       capture_output=True, text=True)
+    # 0은 무시되는 경로가 있다, 1은 하나도 없다는 답이다. 그 밖은 git이 판정하지 못한 것이라 '무시되지 않음'으로 읽지 않는다.
+    if r.returncode not in (0, 1):
+        raise RuntimeError(f"무시되는 파일인지 확인하지 못했다({folder}): {r.stderr.strip() or 'git check-ignore 실패'}")
+    ignored = {rel for rel in r.stdout.split("\0") if rel}
+    return [rel for rel in paths if rel in ignored]
+
+
 def copy_ignored_includes(root: Path, worktree: Path) -> list:
     """새 worktree에 없는 로컬 파일을 가져간다: WORKTREE_INCLUDE의 패턴에 맞고 git이 무시하는 파일(.env 등).
     worktree에는 커밋된 내용만 들어가므로, 이것이 없으면 환경 파일이 필요한 테스트가 phase마다 실패한다.
-    무시되지 않는 파일은 복사하지 않는다(커밋으로 넘어가야 한다). 이름이 패턴에 맞는 폴더(`.env*`에 맞는 가상환경 `.env/`)는
-    통째로 복사하지 않고 알린다. 반환: 복사한 상대 경로."""
+    원본과 worktree 양쪽에서 무시되는 파일만 복사한다. 원본에서 무시되지 않는 파일은 커밋으로 넘어가야 하고,
+    worktree에서 무시되지 않는 파일은 복사하면 그 phase의 커밋에 실린다(복사하지 않고 알린다).
+    이름이 패턴에 맞는 폴더(`.env*`에 맞는 가상환경 `.env/`)는 통째로 복사하지 않고 알린다. 반환: 복사한 상대 경로."""
     include = root / WORKTREE_INCLUDE
     if not include.exists():
         return []
@@ -326,11 +343,15 @@ def copy_ignored_includes(root: Path, worktree: Path) -> list:
     if whole_folders:
         print(f"  {WORKTREE_INCLUDE}: 폴더는 통째로 복사하지 않는다({', '.join(whole_folders)}). "
               "필요한 파일이 있으면 파일 패턴으로 적는다")
-    if not files:
-        return []
-    ignored = subprocess.run(["git", "check-ignore", "-z", "--stdin"], cwd=root, input="\0".join(files) + "\0",
-                             capture_output=True, text=True).stdout
-    copied = [rel for rel in ignored.split("\0") if rel]
+    candidates = _ignored_in(root, files)
+    # worktree에는 커밋된 무시 규칙만 있다. 원본에서만 무시되는 파일(커밋하지 않은 .gitignore의 규칙으로 무시되거나,
+    # worktree에서는 아직 추적 중인 경로)은 거기서 커밋 대상이라, execute.py가 step을 마무리하는 `git add -A`에 실려
+    # 로컬 값이 이력에 들어간다. 원본의 규칙만 보고 복사하지 않고, 복사할 자리에서도 무시되는지 확인한다.
+    copied = _ignored_in(worktree, candidates)
+    skipped = [rel for rel in candidates if rel not in copied]
+    if skipped:
+        print(f"  {WORKTREE_INCLUDE}: worktree에서는 무시되지 않는 파일이라 복사하지 않았다({', '.join(skipped)}). "
+              "복사하면 그 phase의 커밋에 실린다. 이 파일이 필요한 phase면 무시 규칙이나 추적 해제를 커밋한 뒤 다시 띄운다")
     for rel in copied:
         target = worktree / rel
         target.parent.mkdir(parents=True, exist_ok=True)

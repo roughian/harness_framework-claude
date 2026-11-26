@@ -259,6 +259,60 @@ class TestCopyIgnoredIncludes:
         # 이름이 맞는 폴더만 알린다. 그 폴더를 담고 있을 뿐인 상위 폴더(proj/)까지 고치라고 하지 않는다.
         assert "(.env/, proj/.env/)" in capsys.readouterr().out
 
+    def test_file_ignored_only_by_an_uncommitted_rule_is_not_copied(self, root, tmp_path, capsys):
+        # worktree에는 커밋된 무시 규칙만 있다. 원본에서만(커밋하지 않은 .gitignore로) 무시되는 파일을 복사하면
+        # worktree에서는 그냥 새 파일이라 execute.py의 `git add -A`에 실려 커밋된다(로컬 비밀값이 이력에 들어간다).
+        with (root / ".gitignore").open("a") as rules:
+            rules.write("machine-settings.local\n")
+        (root / "machine-settings.local").write_text("TOKEN=secret\n")
+        (root / ".worktreeinclude").write_text(".env*\nmachine-settings.local\n")
+        wt = self._worktree(root, tmp_path)
+        assert sorted(rp.copy_ignored_includes(root, wt)) == [".env.local", "apps/.env"]
+        assert not (wt / "machine-settings.local").exists()
+        assert _git(wt, "status", "--porcelain") == ""   # 복사한 것은 모두 worktree에서도 무시된다
+        # 조용히 빼지 않는다. 무엇을 뺐고 어떻게 하면 넘어가는지 알린다.
+        out = capsys.readouterr().out
+        assert "machine-settings.local" in out and "커밋" in out and ".env.local" not in out
+
+    def test_path_the_worktree_tracks_is_not_overwritten(self, root, tmp_path, capsys):
+        # 원본에서는 추적을 풀고 무시하게 해 두었지만(아직 커밋하지 않았다) worktree에서는 추적 중인 파일이다.
+        # 덮어쓰면 원본의 로컬 값이 그 phase의 변경으로 커밋된다.
+        (root / "settings.json").write_text("shared\n")
+        _git(root, "add", "settings.json")
+        _commit(root, "settings")
+        _git(root, "rm", "-q", "--cached", "settings.json")
+        with (root / ".gitignore").open("a") as rules:
+            rules.write("settings.json\n")
+        (root / "settings.json").write_text("local secret\n")
+        (root / ".worktreeinclude").write_text("settings.json\n")
+        wt = self._worktree(root, tmp_path)
+        assert rp.copy_ignored_includes(root, wt) == []
+        assert (wt / "settings.json").read_text() == "shared\n"
+        assert "settings.json" in capsys.readouterr().out
+
+    def test_file_under_a_folder_ignored_by_a_committed_rule_is_copied(self, root, tmp_path):
+        # 폴더 규칙(`local/`)으로 무시되는 폴더는 새 worktree에 아직 없다. 없는 경로도 커밋된 규칙으로 판정해 복사한다.
+        with (root / ".gitignore").open("a") as rules:
+            rules.write("local/\n")
+        _git(root, "add", ".gitignore")
+        _commit(root, "ignore local/")
+        (root / "local" / "db").mkdir(parents=True)
+        (root / "local" / "db" / "settings.json").write_text("{}\n")
+        (root / ".worktreeinclude").write_text("local/db/settings.json\n")
+        wt = self._worktree(root, tmp_path)
+        assert rp.copy_ignored_includes(root, wt) == ["local/db/settings.json"]
+        assert (wt / "local" / "db" / "settings.json").read_text() == "{}\n"
+        assert _git(wt, "status", "--porcelain") == ""
+
+    def test_nothing_is_copied_when_git_cannot_tell_what_the_target_ignores(self, root, tmp_path):
+        # 판정하지 못한 것을 '무시된다'로도 '무시되지 않는다'로도 읽지 않는다. 복사하지 않고, 그 phase를 띄우지 못한 이유로 올린다.
+        (root / ".worktreeinclude").write_text(".env*\n")
+        plain = tmp_path / "not-a-worktree"
+        plain.mkdir()
+        with pytest.raises(RuntimeError, match="확인하지 못했다"):
+            rp.copy_ignored_includes(root, plain)
+        assert list(plain.iterdir()) == []
+
     def test_no_include_file_copies_nothing(self, root, tmp_path):
         wt = self._worktree(root, tmp_path)
         assert rp.copy_ignored_includes(root, wt) == []
