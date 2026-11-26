@@ -1298,7 +1298,7 @@ class TestUsageLimit:
         # 한도가 끝내 안 풀리면 고치지 못한 채 재리뷰로 넘어가지 않고 phase를 멈춘다.
         executor._config["timeouts_sec"]["limit_wait"] = 0
         limited = subprocess.CompletedProcess("claude", 1, "", "Claude AI usage limit reached|1760000000")
-        executor._run_git = MagicMock()
+        executor._run_git = _git()   # 성공하고 바뀐 것이 없다고 답하는 git
         with patch.object(executor, "_run_claude", return_value=limited), \
              patch.object(ex.review, "build_fix_prompt", return_value="fix"), \
              patch.object(executor, "_block_phase", side_effect=SystemExit(2)) as block, pytest.raises(SystemExit):
@@ -1626,6 +1626,32 @@ class TestFixedAcAfterReviewFix:
         with patch.object(ex.review, "run_review", return_value=_merged()) as run_review:
             executor._review_phase()
         assert run_review.called and not mark.exists()
+
+    def test_fixed_ac_edited_by_hand_during_a_limit_wait_is_kept(self, executor, ac_repo, tmp_project):
+        # 한도에 걸리면 다음 시도까지 몇 시간을 기다릴 수 있다. 그 사이에 사람이 고친 AC는 세션이 바꾼 것이 아니다.
+        # 세션 전체의 시작 커밋과 견줘 되돌리면 그 편집이 사라진다. 시도마다 따로 보고, 기다린 뒤에는 다시 확인한다.
+        limited = subprocess.CompletedProcess("claude", 1, "", "Claude AI usage limit reached|1760000000")
+        executor._run_claude = MagicMock(return_value=limited)
+
+        def person_edits_the_ac(seconds):
+            (tmp_project / AC_SCRIPT).write_text("grep -q old src.txt  # 기다리는 동안 손으로 고침\n")
+
+        with patch.object(ex.time, "sleep", side_effect=person_edits_the_ac), pytest.raises(SystemExit) as exc:
+            executor._fix_review_findings(_merged(blocking=1))
+        assert exc.value.code == 2 and AC_SCRIPT in _blocked_reason(executor)
+        assert "손으로 고침" in (tmp_project / AC_SCRIPT).read_text()
+        assert executor._run_claude.call_count == 1   # 기다린 뒤의 시도는 돌리지 않았다
+
+    def test_session_mark_is_kept_when_git_cannot_compare(self, executor, ac_repo, tmp_project):
+        # 견주지 못한 것을 '바뀐 것 없음'으로 읽으면, 확인하지 못한 채 기록을 지우고 AC 실행으로 넘어간다.
+        mark = executor._fix_session_file()
+        mark.write_text("0" * 40 + "\n")   # 저장소에 없는 커밋
+        (executor._phase_dir / "review.json").write_text(json.dumps(_merged(blocking=1)))
+        with patch.object(ex.review, "run_review") as run_review, patch.object(executor, "_run_ac") as run_ac, \
+             pytest.raises(SystemExit) as exc:
+            executor._review_phase()
+        assert exc.value.code == 2 and not run_review.called and not run_ac.called
+        assert mark.exists() and "확인하지 못했다" in _blocked_reason(executor)
 
     def test_fix_round_that_ends_cleanly_leaves_no_session_mark(self, executor, ac_repo, tmp_project):
         executor._run_claude = _fix_session(tmp_project, **{AC_SCRIPT: "exit 0\n", "src.txt": "old, tidied\n"})
