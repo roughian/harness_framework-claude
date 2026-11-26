@@ -699,18 +699,40 @@ def _passed_file_locked():
         yield
 
 
-def record_passed(base: str, head: str):
-    if is_passed(base, head):
+def _add_record(base: str, head: str, patch_id: str) -> None:
+    """통과 기록 한 줄을 덧붙인다. 같은 base·head의 줄이 이미 있으면 그대로 둔다. 잠금을 쥔 쪽이 부른다.
+    파일은 잠근 뒤에 읽고 연다. 먼저 열면 그 사이에 바꿔치기된 옛 파일에 덧붙인다."""
+    lines = PASSED_FILE.read_text().splitlines() if PASSED_FILE.exists() else []
+    if any(line.split()[:2] == [base, head] for line in lines):
         return
-    line = " ".join(filter(None, [base, head, range_patch_id(base, head)])) + "\n"
-    # 파일은 잠근 뒤에 연다. 먼저 열면 그 사이에 바꿔치기된 옛 파일에 덧붙인다.
-    with _passed_file_locked(), PASSED_FILE.open("a") as f:
-        f.write(line)
+    with PASSED_FILE.open("a") as f:
+        f.write(" ".join(filter(None, [base, head, patch_id])) + "\n")
 
 
 def _is_record_of(parts: list, head: str, patch_id: str) -> bool:
     """통과 기록 한 줄('리뷰 기준 커밋 head [patch-id]')이 이 head의 것이거나 같은 변경 내용의 것인가."""
     return (len(parts) >= 2 and parts[1] == head) or (bool(patch_id) and len(parts) == 3 and parts[2] == patch_id)
+
+
+def _drop_records(head: str, patch_id: str) -> None:
+    """head가 같은 줄과 변경 내용(patch_id)이 같은 줄을 통과 기록에서 지운다. 잠금을 쥔 쪽이 부른다."""
+    if not PASSED_FILE.exists():
+        return
+    lines = PASSED_FILE.read_text().splitlines()
+    kept = [line for line in lines if not _is_record_of(line.split(), head, patch_id)]
+    if len(kept) != len(lines):
+        tmp = PASSED_FILE.with_name(PASSED_FILE.name + ".tmp")
+        tmp.write_text("".join(f"{line}\n" for line in kept))
+        os.replace(tmp, PASSED_FILE)
+
+
+def record_passed(base: str, head: str):
+    """base..head를 통과로 남긴다(기록만). 리뷰 결과와 함께 남길 때는 keep_result를 쓴다."""
+    if is_passed(base, head):
+        return
+    patch_id = range_patch_id(base, head)
+    with _passed_file_locked():
+        _add_record(base, head, patch_id)
 
 
 def revoke_passed(base: str, head: str):
@@ -722,12 +744,27 @@ def revoke_passed(base: str, head: str):
         return
     patch_id = range_patch_id(base, head) if base else ""
     with _passed_file_locked():
-        lines = PASSED_FILE.read_text().splitlines()
-        kept = [line for line in lines if not _is_record_of(line.split(), head, patch_id)]
-        if len(kept) != len(lines):
-            tmp = PASSED_FILE.with_name(PASSED_FILE.name + ".tmp")
-            tmp.write_text("".join(f"{line}\n" for line in kept))
-            os.replace(tmp, PASSED_FILE)
+        _drop_records(head, patch_id)
+
+
+def keep_result(result: dict, range_start: str, head: str) -> None:
+    """result를 head의 리뷰 결과로 보관하고 통과 기록을 그 결과에 맞춘다. 차단 지적이 0건이면 range_start..head를
+    통과로 남기고, 아니면 head의 통과 기록을 지운다(차단 건수가 없는 결과도 통과로 치지 않는다).
+
+    보관과 기록 갱신은 통과 기록 파일의 잠금 하나 안에서 한다. 따로 하면 같은 커밋의 두 리뷰가 엇갈려 끝날 때 보관본과
+    통과 기록이 서로 다른 리뷰의 것이 된다: 차단 리뷰가 결과를 보관하고 기록을 지우기 전에 다른 리뷰가 통과로 끝나면,
+    보관본은 통과인데 통과 기록이 없다(순서가 반대면 차단 결과에 통과 기록이 남는다). 잠금 안에서는 git을 부르지 않는다.
+
+    range_start가 비었으면(범위의 시작을 모름) 통과는 기록하지 않는다. 어디서부터 봤는지 모르는 통과를 남기면 리뷰가
+    보지 않은 범위까지 통과가 된다. 차단일 때는 head가 같은 줄만 지운다."""
+    patch_id = range_patch_id(range_start, head) if range_start else ""
+    is_pass = result.get("blocking") == 0
+    with _passed_file_locked():
+        archive_result(result, head)
+        if not is_pass:
+            _drop_records(head, patch_id)
+        elif range_start:
+            _add_record(range_start, head, patch_id)
 
 
 # ---------- 실행 ----------
@@ -787,7 +824,8 @@ def _run_reviewers(reviewers: dict, prompt: str, timeout_sec: int, work_dir: Opt
 
 def _range_start(base: str, head: str) -> str:
     """리뷰한 범위가 시작하는 커밋(base와 head가 갈라진 곳). 구하지 못하면 빈 문자열.
-    차단으로 끝난 리뷰는 이것을 구하지 못해도 차단 결과를 돌려줘야 한다(예외로 끝나면 리뷰 실패로 바뀐다)."""
+    리뷰어가 다 돈 뒤에 이것을 구하지 못했다고 예외로 끝나면 나온 결과가 리뷰 실패로 바뀐다. 결과는 돌려주고,
+    시작을 모르는 범위를 어떻게 기록할지는 keep_result가 정한다."""
     try:
         return merge_base(base, head)
     except ReviewError:
@@ -847,12 +885,7 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
     write_status({**status, "state": "done", "finished_at": _now(), "blocking": merged["blocking"]})
     # 커밋되지 않은 변경이 섞인 리뷰는 커밋의 기록으로 남기지 않는다(PR 단계·pre-push가 그 커밋의 결과로 믿는다).
     if head or is_worktree_clean():
-        archive_result(merged, reviewed_head)
-        # 그 커밋의 통과 기록이 방금 보관한 결과와 다른 말을 하지 않게 한다.
-        if merged["blocking"]:
-            revoke_passed(_range_start(base_commit, reviewed_head), reviewed_head)
-        else:
-            record_passed(merge_base(base_commit, reviewed_head), reviewed_head)
+        keep_result(merged, _range_start(base_commit, reviewed_head), reviewed_head)
     return merged
 
 

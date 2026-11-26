@@ -1401,6 +1401,77 @@ class TestStatusAndCache:
         recording.join()
         assert rv.is_passed("b" * 40, other) and not rv.is_passed("b" * 40, HEAD_SHA)
 
+    def test_passing_review_whose_range_start_is_unknown_is_kept_but_records_no_pass(self, tmp_path, monkeypatch):
+        # 어디서부터 봤는지 모르는 통과를 기록으로 남기면 보지 않은 범위까지 통과가 된다. 결과는 돌려주고 보관한다.
+        def no_merge_base(a, b):
+            raise rv.ReviewError("git merge-base 실패")
+
+        monkeypatch.setattr(rv, "merge_base", no_merge_base)
+        assert self._review(tmp_path, [])["blocking"] == 0
+        assert rv.load_result(HEAD_SHA)["blocking"] == 0
+        assert not rv.PASSED_FILE.exists() or HEAD_SHA not in rv.PASSED_FILE.read_text()
+
+    def test_result_kept_for_a_commit_and_its_pass_record_come_from_the_same_review(self, tmp_path, monkeypatch):
+        """같은 커밋의 두 리뷰가 엇갈려 끝난다: 차단 리뷰가 결과를 보관한 직후, 통과 기록을 지우기 전에 다른 리뷰가 통과로 끝난다.
+        보관과 기록 갱신이 따로면 보관본은 뒤 리뷰의 통과인데 통과 기록은 앞 리뷰가 지운 채로 남는다(그 반대 순서면 차단
+        결과에 통과 기록이 남는다). 마지막에 끝난 리뷰의 결과와 통과 기록이 같은 말을 해야 한다."""
+        rv.record_passed("b" * 40, HEAD_SHA)  # 이 커밋은 전에 통과한 적이 있다
+        outcomes = {"first": _result([_finding(priority=0)]), "second": _result()}
+        for name in outcomes:
+            (tmp_path / name).mkdir()
+
+        def run_local(commands, timeout_sec):
+            for reviewer, command in commands.items():
+                name = next(n for n in outcomes if str(tmp_path / n) in command)
+                (tmp_path / name / f"review-{reviewer}.raw.json").write_text(json.dumps(outcomes[name]))
+            return {}
+
+        def review(name):
+            rv.run_review("main", tmp_path / name / "r.json", config=self.CONFIG, work_dir=tmp_path / name, only=["codex"])
+
+        monkeypatch.setattr(rv, "run_local", run_local)
+        archive, passing = rv.archive_result, threading.Thread(target=review, args=("second",))
+
+        def archive_then_let_the_other_review_finish(result, head):
+            archive(result, head)
+            if result["blocking"]:
+                passing.start()
+                passing.join(timeout=0.5)  # 한 잠금 안이면 뒤 리뷰는 기다리다가 앞 리뷰가 다 끝난 뒤에 이어 간다
+
+        monkeypatch.setattr(rv, "archive_result", archive_then_let_the_other_review_finish)
+        review("first")
+        passing.join()
+        assert rv.is_passed("b" * 40, HEAD_SHA) == (rv.load_result(HEAD_SHA)["blocking"] == 0)
+
+    def test_keeping_a_blocked_result_takes_back_the_pass_of_that_commit_only(self):
+        other = "e" * 40
+        rv.record_passed("b" * 40, HEAD_SHA)
+        rv.record_passed("b" * 40, other)
+        rv.keep_result({"blocking": 2}, "b" * 40, HEAD_SHA)
+        assert rv.load_result(HEAD_SHA) == {"blocking": 2}
+        assert not rv.is_passed("b" * 40, HEAD_SHA) and rv.is_passed("b" * 40, other)
+
+    def test_keeping_a_passing_result_records_the_range_it_was_given(self):
+        rv.keep_result({"blocking": 0}, "b" * 40, HEAD_SHA)
+        rv.keep_result({"blocking": 0}, "b" * 40, HEAD_SHA)  # 같은 범위를 다시 남겨도 줄이 늘지 않는다
+        assert rv.load_result(HEAD_SHA) == {"blocking": 0}
+        assert rv.is_passed("b" * 40, HEAD_SHA)
+        assert [line.split()[:2] for line in rv.PASSED_FILE.read_text().splitlines()] == [["b" * 40, HEAD_SHA]]
+
+    @pytest.mark.parametrize("result,range_start", [
+        ({"blocking": 0}, ""),          # 범위의 시작을 모른다
+        ({"risk": {"score": 3}}, "b" * 40),  # 차단 건수가 없는 결과는 통과라고 말하지 않는다
+    ])
+    def test_result_that_cannot_vouch_for_a_range_is_kept_without_a_pass(self, result, range_start):
+        rv.record_passed("b" * 40, HEAD_SHA)
+        rv.keep_result(result, range_start, HEAD_SHA)
+        assert rv.load_result(HEAD_SHA) == result
+        if "blocking" in result:
+            # 통과지만 어디서부터인지 모른다. 새 통과를 남기지 않을 뿐, 전에 남은 그 커밋의 통과는 그대로다.
+            assert rv.PASSED_FILE.read_text().count(HEAD_SHA) == 1
+        else:
+            assert not rv.is_passed("b" * 40, HEAD_SHA)
+
     def test_dirty_worktree_is_not_cached(self, tmp_path, monkeypatch):
         monkeypatch.setattr(rv, "is_worktree_clean", lambda: False)
         work = tmp_path / "w"
