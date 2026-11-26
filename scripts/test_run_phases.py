@@ -357,13 +357,34 @@ class TestMain:
         assert [c.args[0]["dir"] for c in self.launch.call_args_list] == ["b"]
         assert label in capsys.readouterr().out
 
-    def test_one_failed_launch_does_not_stop_the_others(self, repo, capsys):
+    @pytest.mark.parametrize("failure, shown", [
+        (RuntimeError("a worktree 생성 실패: already exists"), "already exists"),
+        # herdr pane에 명령을 넣지 못했다(launch는 `herdr pane run`을 check=True로 돌린다)
+        (subprocess.CalledProcessError(1, ["herdr", "pane", "run", "p9", "python3 scripts/execute.py a"]),
+         "CalledProcessError"),
+        # 로컬 파일을 복사하지 못했거나 execute.py를 띄우지 못했다
+        (PermissionError(13, "Permission denied", "/wt-a/.env.local"), "Permission denied"),
+        # phase의 index.json을 읽을 수 없어 리뷰 기준을 적어 넣지 못했다
+        (json.JSONDecodeError("Expecting value", "{", 1), "JSONDecodeError"),
+    ])
+    def test_one_failed_launch_does_not_stop_the_others(self, repo, capsys, failure, shown):
+        # phase 하나를 띄우다 실패한 것은 그 phase의 일이다. 예외로 올라가면 서로 독립인 다른 phase까지 뜨지 못한다.
         _git(repo, "add", "-A")
         _commit(repo, "phases")
-        self.launch.side_effect = [RuntimeError("a worktree 생성 실패: already exists"), None]
+        self.launch.side_effect = [failure, None]
         assert rp.main() == 1
         assert self.launch.call_count == 2
-        assert "already exists" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "오류: a" in out and shown in out
+
+    def test_bug_in_the_launcher_is_not_passed_off_as_a_failed_phase(self, repo):
+        # 그 phase의 실패로 바꾸는 것은 바깥 것(git, herdr, 파일, 프로세스)이 실패한 경우뿐이다.
+        # 프로그램 오류까지 "띄우지 못함" 한 줄로 삼키면 고칠 기회가 없다.
+        _git(repo, "add", "-A")
+        _commit(repo, "phases")
+        self.launch.side_effect = AttributeError("'NoneType' object has no attribute 'pid'")
+        with pytest.raises(AttributeError):
+            rp.main()
 
     def test_dry_run_launches_nothing(self, repo, monkeypatch):
         _git(repo, "add", "-A")
@@ -820,19 +841,25 @@ class TestWatch:
         assert rp.watch(pipeline, 3, 0, "medium", sleep=self.naps.append) == 1
         assert _statuses(pipeline)["a"] == "pending"
 
-    def test_phase_that_could_not_start_frees_its_slot_for_the_next(self, pipeline, capsys):
+    @pytest.mark.parametrize("failure, shown", [
+        (RuntimeError("worktree 생성 실패: already exists"), "already exists"),
+        (subprocess.CalledProcessError(1, ["herdr", "pane", "run", "p9", "python3 scripts/execute.py a"]), "herdr"),
+        (OSError(28, "No space left on device"), "No space left"),
+    ])
+    def test_phase_that_could_not_start_frees_its_slot_for_the_next(self, pipeline, capsys, failure, shown):
         # 자리가 하나일 때 첫 phase를 띄우지 못했다고 끝내면, 띄울 수 있는 다음 phase가 '상한 도달'이라는 틀린 이유로 남는다.
+        # 띄우다 난 예외가 그대로 올라가면 더 나쁘다. 돌고 있던 phase를 지켜보는 것까지 함께 끝난다.
         real = self._launch
 
         def launch(phase, root):
             if phase["dir"] == "a":
-                raise RuntimeError("worktree 생성 실패: already exists")
+                raise failure
             real(phase, root)
         rp.launch = launch
         assert self._watch(pipeline, limit=1) == 1
         assert self.started == ["b"] and _statuses(pipeline)["b"] == "completed"
         out = capsys.readouterr().out
-        assert "already exists" in out and "상한" not in out
+        assert shown in out and "상한" not in out
 
     @pytest.mark.parametrize("status", ["blocked", "error"])
     def test_phase_stuck_in_this_folder_is_not_reported_as_done(self, pipeline, capsys, status):

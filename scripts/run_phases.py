@@ -54,6 +54,11 @@ LOOK_BEFORE_PUSH_RISK = ("high", "critical")
 STUCK_STATUSES = ("blocked", "error")
 # 새 worktree로 복사할, git이 무시하는 로컬 파일 목록(gitignore 문법). Claude Code가 자기 worktree에 쓰는 것과 같은 파일이다.
 WORKTREE_INCLUDE = ".worktreeinclude"
+# phase를 띄우다 바깥 것이 실패할 때 올라오는 예외. 그 phase 하나의 실패로 다룬다(start_phase).
+# RuntimeError: git worktree·herdr 명령이 실패했다 / CalledProcessError: herdr pane에 명령을 넣지 못했다 /
+# OSError: 실행 파일이 없다, 로컬 파일을 복사하지 못했다, execute.py를 띄우지 못했다 / ValueError: phase index나 herdr 응답을 읽을 수 없다.
+# 이 밖의 예외는 프로그램 오류라 잡지 않는다.
+LAUNCH_ERRORS = (RuntimeError, OSError, subprocess.SubprocessError, ValueError)
 
 
 def _clock() -> float:
@@ -356,8 +361,9 @@ def start_phase(phase: dict, root: Path, dry_run: bool = False) -> Optional[str]
         return None
     try:
         launch(phase, root)
-    except RuntimeError as err:
-        return str(err)
+    except LAUNCH_ERRORS as err:
+        # 이 phase만 실패로 둔다. 올려 보내면 서로 독립인 다른 phase도 뜨지 못하고, 돌던 phase를 지켜보는 --watch까지 끝난다.
+        return str(err) if type(err) is RuntimeError else f"띄우지 못했다({type(err).__name__}): {err}"
     return None
 
 
