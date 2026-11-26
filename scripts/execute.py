@@ -103,6 +103,9 @@ class StepExecutor:
     FEAT_MSG = "feat({phase}): step {num} — {name}"
     CHORE_MSG = "chore({phase}): step {num} output"
     FIX_MSG = "fix({phase}): address review findings"
+    # 고정 AC 경로를 git에 넘길 때 앞에 붙인다. 경로를 적힌 글자 그대로 맞춘다. 없으면 `[id].test.tsx` 같은 이름의
+    # [ ] * ? 를 git이 패턴으로 읽어 다른 파일(`i.test.tsx`)을 가리키고 정작 그 파일은 보지 않는다.
+    LITERAL_PATHS = ("--literal-pathspecs",)
     PROGRESS_REL = "docs/PROGRESS.md"
     PUSH_BLOCKED_RISK_LEVELS = ("high", "critical")
     TIMEOUT_EXIT_CODE = -1
@@ -540,7 +543,8 @@ class StepExecutor:
         if not paths:
             return []
         # --no-renames: 이름을 바꾼 것은 지움과 새 파일로 따로 낸다(한 줄에 경로가 둘 오지 않는다). -z: 경로를 꾸미지 않는다.
-        out = self._run_git("status", "--porcelain", "--untracked-files=all", "--no-renames", "-z", "--", *paths).stdout
+        out = self._run_git(*self.LITERAL_PATHS, "status", "--porcelain", "--untracked-files=all", "--no-renames", "-z",
+                            "--", *paths).stdout
         return [(entry[:2], entry[3:]) for entry in out.split("\0") if entry]
 
     def _failed_acs(self) -> list:
@@ -549,7 +553,7 @@ class StepExecutor:
         step마다 번갈아 하면 아직 되돌리지 않은 파일로 통과한 AC가 최종 상태에서는 실패한다."""
         failed = []
         for step in self._read_json(self._index_file)["steps"]:
-            error = self._run_ac(step)
+            error = self._run_ac(step) if step.get("ac") else None
             if error:
                 print(f"  ✗ Step {step['step']}: {step['name']} — {error}")
                 failed.append(f"step {step['step']} {step['name']}({step['ac']})")
@@ -563,16 +567,17 @@ class StepExecutor:
         if not paths:
             return [], [], None
         # -z: "상태\0경로\0…"로 낸다. --no-renames: 이름을 바꾼 것은 지움과 새 파일로 따로 낸다.
-        fields = [field for field in self._run_git("diff", "--name-status", "--no-renames", "-z", before, "--",
-                                                   *paths).stdout.split("\0") if field]
+        fields = [field for field in self._run_git(*self.LITERAL_PATHS, "diff", "--name-status", "--no-renames", "-z",
+                                                   before, "--", *paths).stdout.split("\0") if field]
         changed = list(zip(fields[0::2], fields[1::2]))
-        untracked = [path for path in self._run_git("ls-files", "--others", "--exclude-standard", "-z", "--",
-                                                    *paths).stdout.split("\0") if path]
+        untracked = [path for path in self._run_git(*self.LITERAL_PATHS, "ls-files", "--others", "--exclude-standard",
+                                                    "-z", "--", *paths).stdout.split("\0") if path]
         added = [path for state, path in changed if state.startswith("A")] + untracked
         edited = [path for state, path in changed if not state.startswith("A")]
         if added:
-            self._run_git("reset", "-q", "--", *added)  # 스테이징만 된 새 파일은 풀어 둔다(파일은 그대로)
-        if edited and self._run_git("checkout", before, "--", *edited).returncode != 0:
+            # 스테이징만 된 새 파일은 풀어 둔다(파일은 그대로)
+            self._run_git(*self.LITERAL_PATHS, "reset", "-q", "--", *added)
+        if edited and self._run_git(*self.LITERAL_PATHS, "checkout", before, "--", *edited).returncode != 0:
             return [], added, f"수정 세션이 고친 고정 AC를 되돌리지 못했다: {', '.join(edited)}. 사람이 확인한다"
         if edited:
             print(f"  ! 수정 세션이 고친 고정 AC를 되돌렸다: {', '.join(edited)}")
@@ -841,7 +846,7 @@ class StepExecutor:
                 hint = (f". 수정 세션이 고친 고정 AC는 되돌렸다({', '.join(reverted)}). AC 자체를 고쳐야 하면 "
                         "오케스트레이터가 고쳐 커밋한 뒤 다시 실행한다") if reverted else ""
                 error = f"고정 AC 실패: {', '.join(failed)}{hint}"
-        self._run_git("add", "-A", "--", ".", *(f":(exclude){path}" for path in added))
+        self._run_git("add", "-A", "--", ".", *(f":(exclude,literal){path}" for path in added))
         if self._run_git("diff", "--cached", "--quiet").returncode != 0:
             self._run_git("commit", "-m", self.FIX_MSG.format(phase=self._phase_name))
         if error:

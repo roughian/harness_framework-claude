@@ -1530,6 +1530,22 @@ class TestFixedAcAfterReviewFix:
             "fix(mvp): address review findings", "", AC_SCRIPT]
         assert ac_repo("status", "--porcelain") == ""
 
+    def test_fixed_ac_whose_name_reads_as_a_pattern_is_matched_as_written(self, executor, ac_repo, tmp_project, phase_dir):
+        # `[id].sh`를 git이 패턴으로 읽으면 `i.sh`·`d.sh`를 가리키고 정작 그 파일은 보지 않는다.
+        literal, lookalike = "tests/ac/[id].sh", "tests/ac/i.sh"
+        (tmp_project / literal).write_text("true\n")
+        (tmp_project / lookalike).write_text("true\n")
+        index = json.loads((phase_dir / "index.json").read_text())
+        index["steps"][2].update(ac="true", ac_files=[literal])
+        (phase_dir / "index.json").write_text(json.dumps(index))
+        ac_repo("add", "-A")
+        ac_repo("commit", "-q", "-m", "a fixed ac with brackets in its name")
+        executor._config = {**executor._config, "fixed_ac_paths": []}
+        executor._run_claude = _fix_session(tmp_project, **{literal: "exit 0\n", lookalike: "exit 0  # 고정 AC가 아니다\n"})
+        executor._fix_review_findings(_merged(blocking=1))
+        assert (tmp_project / literal).read_text() == "true\n"
+        assert ac_repo("show", "--name-only", "--format=", "HEAD").splitlines() == [lookalike]
+
     def test_fix_that_passes_only_with_an_edited_ac_blocks_the_phase(self, executor, ac_repo, tmp_project):
         # 수정이 동작을 바꾸고 AC도 거기에 맞춰 고쳤다. AC를 되돌리면 실패한다. 맞는 쪽이 어느 것인지는 사람이 정한다.
         executor._run_claude = _fix_session(tmp_project, **{AC_SCRIPT: "grep -q new src.txt\n", "src.txt": "new\n"})
@@ -1648,7 +1664,7 @@ class TestFixedAcAfterReviewFix:
     def test_session_edit_that_cannot_be_put_back_blocks_the_phase(self, executor, ac_repo, tmp_project):
         executor._run_claude = _fix_session(tmp_project, **{AC_SCRIPT: "exit 0\n"})
         real_git = executor._run_git
-        executor._run_git = lambda *args: (subprocess.CompletedProcess(args, 1, "", "locked") if args[0] == "checkout"
+        executor._run_git = lambda *args: (subprocess.CompletedProcess(args, 1, "", "locked") if "checkout" in args
                                            else real_git(*args))
         with patch.object(executor, "_run_ac") as run_ac, pytest.raises(SystemExit) as exc:
             executor._fix_review_findings(_merged(blocking=1))
