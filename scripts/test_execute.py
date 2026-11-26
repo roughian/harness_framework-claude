@@ -855,6 +855,15 @@ class TestVerifyReview:
         # PR 단계가 다시 리뷰하지 않도록 최종 커밋에 결과를 남긴다.
         assert ex.review.load_result("abc1234")["blocking"] == 0
 
+    def test_finalize_records_no_pass_when_the_review_base_is_no_ancestor_of_the_phase(self, executor, git_log):
+        # execute.py의 리뷰는 작업 폴더를 기준 커밋과 견준다. 기준이 이 브랜치의 조상이 아니면(기준 브랜치가 따로 나아갔다)
+        # 리뷰어가 본 것은 '기준..HEAD' 범위가 아니다. 둘이 갈라진 곳부터를 통과로 남기지 않는다.
+        fake = executor._run_git
+        executor._run_git = lambda *args: (MagicMock(returncode=1, stdout="", stderr="")
+                                           if args[:2] == ("merge-base", "--is-ancestor") else fake(*args))
+        executor._finalize(_merged())
+        assert not ex.review.PASSED_FILE.exists() and ex.review.load_result("abc1234") is None
+
     def test_finalize_records_the_pass_from_the_commit_the_review_was_based_on(self, executor, git_log):
         # 통과로 남기는 범위는 리뷰가 기준으로 삼은 그 커밋에서 구한다. 브랜치 이름으로 다시 구하면, 리뷰 뒤에 그 브랜치가
         # 움직였을 때 리뷰가 보지 않은 범위가 통과로 남을 수 있다. 그 커밋을 남기지 않은 옛 결과는 이름으로 구한다.

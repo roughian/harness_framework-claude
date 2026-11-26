@@ -753,6 +753,9 @@ def keep_result(result: dict, range_start: str, head: str) -> None:
     range_start가 비었으면(범위의 시작을 모름) 통과는 기록하지 않는다. 어디서부터 봤는지 모르는 통과를 남기면 리뷰가
     보지 않은 범위까지 통과가 된다. 차단일 때는 head가 같은 줄만 지운다."""
     patch_id = range_patch_id(range_start, head) if range_start else ""
+    # 어디서부터 본 결과인지를 결과에 함께 남긴다. 읽는 쪽(run_phases의 merge)이 기준 커밋에서 다시 셈하면, 기준이 head의
+    # 조상이 아닌 리뷰에서 실제로 본 것보다 넓은 범위를 본 것으로 읽는다.
+    result = {**result, **({"range_start": range_start} if range_start else {})}
     with _passed_file_locked():
         if result.get("blocking") == 0:
             archive_result(result, head)
@@ -881,10 +884,16 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
     _write_json_atomic(out, merged)
     write_status({**status, "state": "done", "finished_at": _now(), "blocking": merged["blocking"]})
     # 커밋되지 않은 변경이 섞인 리뷰는 커밋의 기록으로 남기지 않는다(PR 단계·pre-push가 그 커밋의 결과로 믿는다).
-    # 작업 트리를 본 리뷰는 시작할 때도 끝날 때도 깨끗하고 그 사이 HEAD가 그대로였을 때만 그 커밋의 리뷰다. 끝에만 보면,
-    # 도는 동안 변경을 커밋했거나 커밋이 더 붙은 리뷰가(리뷰어는 다른 내용을 봤다) 시작 때 HEAD의 결과로 남는다.
-    if head or (is_commit_at_start and is_worktree_clean() and resolve_commit("HEAD") == reviewed_head):
+    if head:
+        # 커밋을 준 리뷰는 `기준...head`를 본다: 둘이 갈라진 커밋부터다.
         keep_result(merged, _range_start(base_commit, reviewed_head), reviewed_head)
+    elif (is_commit_at_start and is_worktree_clean() and resolve_commit("HEAD") == reviewed_head
+          and is_ancestor(base_commit, reviewed_head)):
+        # 작업 트리를 본 리뷰는 `git diff <기준>`을 본다. 그것이 '기준..HEAD' 범위의 리뷰인 것은, 시작할 때도 끝날 때도
+        # 트리가 깨끗하고 그 사이 HEAD가 그대로였으며(끝에만 보면 도는 동안 커밋된 변경이 시작 때 HEAD의 결과로 남는다)
+        # 기준이 HEAD의 조상일 때뿐이다. 조상이 아니면 리뷰어는 기준의 내용과 견준 차이를 본 것이라, 둘이 갈라진 곳부터를
+        # 통과로 남기면 보지 않은 변경(기준에도 똑같이 들어 있는 변경)까지 통과가 된다.
+        keep_result(merged, base_commit, reviewed_head)
     return merged
 
 

@@ -836,6 +836,37 @@ class TestMergePhase:
         assert error and "범위" in error and f"{head}.json" in error
         assert not (pipeline / "src" / "a.txt").exists()
 
+    def test_review_against_a_base_that_split_off_does_not_vouch_for_the_phase(self, pipeline):
+        # 기준이 이 phase의 조상이 아닌 리뷰(작업 트리를 다른 가지의 커밋과 견줬다)는 그 기준의 '내용'과의 차이만 봤다.
+        # 같은 변경이 양쪽에 있으면 빈 diff로 low가 나온다. 둘이 갈라진 곳부터 봤다고 치면 그 low가 phase 전체의 것이 된다.
+        wt, _, head = self._two_commit_phase(pipeline, {**PASSED, "risk_level": "critical", "risk_score": 80})
+        target = rp.current_branch(pipeline)
+        _git(pipeline, "branch", "sibling", target)
+        other = pipeline.parent / "wt-sibling"
+        _git(pipeline, "worktree", "add", "-q", str(other), "sibling")
+        (other / "src").mkdir(exist_ok=True)
+        (other / "src" / "a.txt").write_text((wt / "src" / "a.txt").read_text())   # 같은 변경을 담은 다른 가지
+        _git(other, "add", "-A")
+        _git(other, "commit", "-q", "-m", "the same change on another branch")
+        sibling = _git(other, "rev-parse", "HEAD").strip()
+        rp.review.archive_result({"base": sibling, "base_commit": sibling, "head": head, "blocking": 0,
+                                  "risk": {"level": "low", "score": 2}}, head)
+        error = rp.merge_phase(pipeline, "a", wt, target)
+        assert error and "범위" in error
+        assert not (pipeline / "src" / "a.txt").exists()
+
+    def test_result_is_read_by_the_start_it_recorded(self, pipeline):
+        # 리뷰가 어디서부터 봤는지를 결과에 남긴다(range_start). 그 값이 합치려는 범위를 덮을 때만 그 결과를 쓴다.
+        wt, middle, head = self._two_commit_phase(pipeline)
+        target = rp.current_branch(pipeline)
+        start = _git(pipeline, "merge-base", target, head).strip()
+        rp.review.archive_result({"base": "main", "head": head, "blocking": 0, "range_start": middle,
+                                  "risk": {"level": "low", "score": 2}}, head)
+        assert "범위" in rp.merge_phase(pipeline, "a", wt, target)
+        rp.review.archive_result({"base": "main", "head": head, "blocking": 0, "range_start": start,
+                                  "risk": {"level": "low", "score": 2}}, head)
+        assert rp.merge_phase(pipeline, "a", wt, target) is None
+
     def test_review_that_does_not_say_which_commit_it_started_from_is_left_for_a_person(self, pipeline):
         # 브랜치 이름만 남은 결과는 그때 어디서부터 봤는지 말해 주지 못한다(브랜치는 그 뒤에 움직인다).
         wt, _, head = self._two_commit_phase(pipeline)
@@ -913,6 +944,28 @@ class TestMergePhase:
         assert self._is_untouched(pipeline, shared)
         # 목록에도 설정에도 없는 파일은 고정 AC가 아니다.
         assert rp.merge_phase(pipeline, "a", wt, target) is None
+
+    def test_fixed_folders_are_read_from_the_settings_the_phase_started_from(self, pipeline):
+        # --watch를 띄울 때 읽은 설정만 쓰면, 도는 동안 합쳐진 phase가 보호할 폴더를 더했을 때 그 뒤에 시작한 phase를
+        # 옛 목록으로 본다. phase가 시작한 커밋의 설정을 읽는다(부른 쪽은 옛 목록인 빈 목록을 넘긴다).
+        shared = "tests/ac/test_shared.py"
+        (pipeline / "harness.config.json").write_text(json.dumps({"fixed_ac_paths": ["tests/ac/"]}))
+        _plan_fixed_ac(pipeline, others=[shared])
+        wt = _finish_with_a_fix_commit(pipeline, edited=[shared])
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline), fixed_paths=[])
+        assert error and "고정 AC" in error and shared in error
+        assert self._is_untouched(pipeline, shared)
+
+    @pytest.mark.parametrize("settings", ["{not json", json.dumps({"fixed_ac_paths": "tests/ac/"}),
+                                          json.dumps({"fixed_ac_paths": ["tests/ac/", 3]}), json.dumps(["tests/ac/"])])
+    def test_settings_that_cannot_be_read_where_the_phase_started_leave_it_for_a_person(self, pipeline, settings):
+        # 읽을 수 없는 설정을 '보호할 폴더 없음'으로 읽으면 확인하지 못한 채 합친다.
+        (pipeline / "harness.config.json").write_text(settings)
+        _plan_fixed_ac(pipeline)
+        wt = _finish_with_a_fix_commit(pipeline, edited=["tests/unit/test_a.py"])
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert error and "harness.config.json" in error
+        assert not (pipeline / "src" / "a.txt").exists()
 
     def test_file_added_under_a_fixed_folder_counts_as_a_change(self, pipeline):
         _plan_fixed_ac(pipeline)

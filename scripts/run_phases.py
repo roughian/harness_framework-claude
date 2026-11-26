@@ -212,13 +212,18 @@ def risk_of(result: dict) -> tuple:
 
 
 def reviewed_from(root: Path, result: dict, head: str) -> str:
-    """보관된 리뷰 결과가 본 범위의 시작 커밋(그 리뷰의 기준과 head가 갈라진 곳). 알 수 없으면 빈 문자열.
-    기준은 결과에 남은 커밋(base_commit)으로 읽는다. 그것을 남기기 전의 결과는 base가 커밋 해시일 때만 쓴다.
-    브랜치 이름으로 남은 base는 그 뒤에 움직였을 수 있어, 그때 어디서부터 봤는지 말해 주지 못한다."""
+    """보관된 리뷰 결과가 본 범위의 시작 커밋. 알 수 없으면 빈 문자열.
+    결과에 남은 값(range_start)을 쓴다. 그것을 남기기 전의 결과는 기준 커밋(base_commit, 없으면 커밋 해시인 base)이
+    head의 조상일 때만 그 커밋부터 봤다고 본다. 조상이 아닌 기준으로 작업 트리를 본 리뷰는 둘이 갈라진 곳부터가 아니라
+    기준의 내용과 견준 차이를 본 것이라(같은 변경이 양쪽에 있으면 빈 diff다) 어디서부터 봤는지 말할 수 없다.
+    브랜치 이름으로 남은 base도 그 뒤에 움직였을 수 있어 쓰지 않는다."""
+    start = result.get("range_start")
+    if isinstance(start, str) and review.FULL_SHA.fullmatch(start):
+        return start
     base = result.get("base_commit") or result.get("base")
     if not isinstance(base, str) or not review.FULL_SHA.fullmatch(base):
         return ""
-    return _git_out(root, "merge-base", base, head)
+    return base if _is_ancestor(root, base, head) else ""
 
 
 def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
@@ -226,10 +231,32 @@ def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
     return r.returncode == 0
 
 
+def configured_fixed_paths(root: Path, start: str) -> Optional[list]:
+    """start 커밋의 harness.config.json에 적힌 fixed_ac_paths. 그 커밋에 설정 파일이 없으면 빈 목록, 읽을 수 없으면 None.
+    --watch를 띄울 때 읽은 설정만 쓰면, 도는 동안 합쳐진 phase가 보호할 폴더를 더했을 때 그 뒤에 시작한 phase를
+    옛 목록으로 보게 된다. phase마다 그 phase가 시작한 커밋의 설정을 읽는다(ac_files를 읽는 곳과 같다)."""
+    spec = f"{start}:{cfg.CONFIG_FILE.name}"
+    if subprocess.run(["git", "cat-file", "-e", spec], cwd=root, capture_output=True).returncode != 0:
+        return []
+    try:
+        paths = json.loads(_git_out(root, "show", spec)).get("fixed_ac_paths")
+    except (ValueError, AttributeError):
+        return None
+    if paths is None:
+        return []
+    # 그 커밋의 설정은 읽을 때 검사(config._validate)를 거치지 않았다. 목록이 아닌 값을 그대로 쓰면 엉뚱한 경로들을 본다.
+    is_readable = isinstance(paths, list) and all(isinstance(path, str) and path for path in paths)
+    return paths if is_readable else None
+
+
 def fixed_ac_of(root: Path, start: str, name: str, fixed_paths=()) -> Optional[list]:
-    """이 phase의 고정 AC 경로: 모든 step의 ac_files와 설정의 fixed_ac_paths. phase 정의를 읽을 수 없으면 None.
+    """이 phase의 고정 AC 경로: 모든 step의 ac_files와 설정의 fixed_ac_paths(시작 커밋의 설정과, 부른 쪽이 넘긴
+    fixed_paths). phase 정의나 그 커밋의 설정을 읽을 수 없으면 None.
     ac_files는 합치려는 범위의 시작 커밋(start)에 있는 정의에서 읽는다. worktree나 끝 커밋의 index.json은 그 phase의
     worker가 고칠 수 있는 파일이라, 거기서 읽으면 AC를 고친 쪽이 목록에서 그 파일을 빼는 것으로 확인을 피할 수 있다."""
+    configured = configured_fixed_paths(root, start)
+    if configured is None:
+        return None
     try:
         steps = json.loads(_git_out(root, "show", f"{start}:phases/{name}/index.json"))["steps"]
     except (ValueError, KeyError, TypeError):
@@ -245,7 +272,7 @@ def fixed_ac_of(root: Path, start: str, name: str, fixed_paths=()) -> Optional[l
         if any(not isinstance(path, str) or not path for path in files or []):
             return None
         listed += files or []
-    return list(dict.fromkeys([*listed, *fixed_paths]))
+    return list(dict.fromkeys([*listed, *configured, *fixed_paths]))
 
 
 def changed_between(root: Path, start: str, head: str, paths: list) -> Optional[list]:
@@ -321,8 +348,8 @@ def merge_phase(root: Path, name: str, worktree: Path, target: str,
     # 하므로 놓칠 수 있고, 받아들일 변경인지는 여기서 가릴 수 없다. 누가 바꿨든 합치지 않고 사람에게 넘긴다.
     fixed = fixed_ac_of(root, start, name, fixed_paths)
     if fixed is None:
-        return (f"시작 커밋({start[:7]})의 phases/{name}/index.json을 읽을 수 없어, 어느 파일이 고정 AC인지 몰라 "
-                "그것이 그대로인지 확인하지 못했다. phase 정의를 확인하고 사람이 정한다")
+        return (f"시작 커밋({start[:7]})의 phases/{name}/index.json이나 harness.config.json을 읽을 수 없어, 어느 파일이 "
+                "고정 AC인지 몰라 그것이 그대로인지 확인하지 못했다. phase 정의와 설정을 확인하고 사람이 정한다")
     if fixed:
         changed = changed_between(root, start, head, fixed)
         if changed is None:
