@@ -121,6 +121,10 @@ class StepExecutor:
     REVIEW_COST_KEY = "review_cost_usd"
     # 이 phase가 사용량 한도에서 기다린 시간(초)을 두는 키. index.json(phase 합계)과 steps[].usage(step별)에 쓴다.
     LIMIT_WAIT_KEY = "limit_wait_sec"
+    # 리뷰 수정 세션을 시작한 커밋을 적어 두는 파일 이름(git 폴더 안, {phase}는 phase 폴더 이름). 세션이 고정 AC에서
+    # 바꾼 것을 되돌렸음을 확인하면 지운다. 남아 있으면 그 세션은 뒷정리 없이 끝난 것이다(세션 도중 execute.py가 죽었거나,
+    # 되돌릴 수 없는 새 파일이 남았다). 실행 표시처럼 git 폴더에 둔다: 작업 폴더에 두면 `git add -A`에 실려 커밋된다.
+    FIX_SESSION_FILE = "harness-fix-session-{phase}"
     TZ = timezone(timedelta(hours=9))
     # worker가 status를 바꾸지 않고 끝났을 때의 기본 에러 문구.
     NO_STATUS_MESSAGE = "Step did not update status"
@@ -483,14 +487,22 @@ class StepExecutor:
     # --- 고정 AC ---
     # step에 ac(커맨드)·ac_files(오케스트레이터가 미리 쓴 인수 테스트)가 있으면 worker의 자기 보고보다 이 결과를 믿는다.
 
-    @staticmethod
-    def _fixed_ac_section(step: dict) -> str:
+    def _fixed_ac_section(self, step: dict) -> str:
+        """step 프롬프트의 고정 AC 절. 이 step의 ac_files와, 목록에 없는 인수 테스트가 있는 설정의 fixed_ac_paths를 알린다.
+        뒤의 것을 알리지 않으면 worker가 그 폴더에 파일을 만들거나 고쳐도 step은 끝나고, 다 돈 뒤에야 --watch가
+        '고정 AC를 바꿨다'며 그 phase를 합치지 않는다."""
         files = step.get("ac_files") or []
-        if not files:
+        folders = cfg.fixed_ac_paths(self._config)
+        if not files and not folders:
             return ""
-        return ("## 고정 AC\n\n오케스트레이터가 미리 쓴 인수 테스트다. 고치지 마라. "
-                "execute.py가 끝난 뒤 AC를 직접 다시 돌리고 이 파일이 바뀌었는지 확인한다.\n"
-                + "".join(f"- {f}\n" for f in files) + "\n")
+        section = "## 고정 AC\n\n오케스트레이터가 미리 쓴 인수 테스트다. 고치지 마라.\n"
+        if files:
+            section += ("execute.py가 끝난 뒤 AC를 직접 다시 돌리고 이 파일이 바뀌었는지 확인한다.\n"
+                        + "".join(f"- {f}\n" for f in files))
+        if folders:
+            section += ("아래 경로의 다른 파일도 인수 테스트다. 고치거나 그 아래에 새 파일을 만들지 마라"
+                        "(이 경로를 바꾼 phase는 사람이 확인하기 전에는 합쳐지지 않는다).\n" + "".join(f"- {f}\n" for f in folders))
+        return section + "\n"
 
     def _ac_base(self) -> str:
         """고정 AC 비교 기준 커밋. phase 첫 실행 때 한 번만 정해 index.json에 남긴다.
@@ -522,9 +534,9 @@ class StepExecutor:
     def _restore_ac_files(self, step: dict, base: str) -> Optional[str]:
         """worker가 AC 파일을 고쳤으면 기준 커밋으로 되돌리고 에러를 돌려준다."""
         files = step.get("ac_files") or []
-        if not files or self._run_git("diff", "--quiet", base, "--", *files).returncode == 0:
+        if not files or self._run_git(*self.LITERAL_PATHS, "diff", "--quiet", base, "--", *files).returncode == 0:
             return None
-        if self._run_git("checkout", base, "--", *files).returncode != 0:
+        if self._run_git(*self.LITERAL_PATHS, "checkout", base, "--", *files).returncode != 0:
             return f"고정 AC 파일이 바뀌었는데 되돌리지 못했다: {', '.join(files)}. 사람이 확인해야 한다."
         return f"고정 AC 파일을 고쳤다(되돌림): {', '.join(files)}. AC 파일은 그대로 두고 구현을 고쳐라."
 
@@ -559,21 +571,25 @@ class StepExecutor:
                 failed.append(f"step {step['step']} {step['name']}({step['ac']})")
         return failed
 
-    def _undo_session_edits(self, paths: list, before: str) -> tuple:
-        """방금 돈 수정 세션이 고정 AC 경로에서 바꾼 것을 되돌린다. (되돌린 파일, 되돌릴 수 없는 새 파일, 에러)를 돌려준다.
-        before는 세션을 시작한 커밋이다. 그때 이 경로에 커밋되지 않은 변경이 없었으므로(_fix_review_findings가 확인한다)
-        그 커밋과 달라진 것은 모두 세션이 만든 것이다. 작업 폴더의 변경만 보지 않고 그 커밋과 견준다: 세션이 스스로
-        커밋해 버리면 작업 폴더는 깨끗하다. 새 파일은 되돌릴 원본이 없다. 지우지 않고 사람에게 알린다."""
+    def _changed_since(self, paths: list, commit: str) -> tuple:
+        """commit 뒤로 paths 아래에서 달라진 것을 (고치거나 지운 파일, 새 파일)로 돌려준다. 커밋된 변경과 작업 폴더의
+        변경을 모두 본다: 세션이 스스로 커밋해 버리면 작업 폴더는 깨끗하다."""
         if not paths:
-            return [], [], None
+            return [], []
         # -z: "상태\0경로\0…"로 낸다. --no-renames: 이름을 바꾼 것은 지움과 새 파일로 따로 낸다.
         fields = [field for field in self._run_git(*self.LITERAL_PATHS, "diff", "--name-status", "--no-renames", "-z",
-                                                   before, "--", *paths).stdout.split("\0") if field]
+                                                   commit, "--", *paths).stdout.split("\0") if field]
         changed = list(zip(fields[0::2], fields[1::2]))
         untracked = [path for path in self._run_git(*self.LITERAL_PATHS, "ls-files", "--others", "--exclude-standard",
                                                     "-z", "--", *paths).stdout.split("\0") if path]
         added = [path for state, path in changed if state.startswith("A")] + untracked
-        edited = [path for state, path in changed if not state.startswith("A")]
+        return [path for state, path in changed if not state.startswith("A")], added
+
+    def _undo_session_edits(self, paths: list, before: str) -> tuple:
+        """방금 돈 수정 세션이 고정 AC 경로에서 바꾼 것을 되돌린다. (되돌린 파일, 되돌릴 수 없는 새 파일, 에러)를 돌려준다.
+        before는 세션을 시작한 커밋이다. 그때 이 경로에 커밋되지 않은 변경이 없었으므로(_fix_review_findings가 확인한다)
+        그 커밋과 달라진 것은 모두 세션이 만든 것이다. 새 파일은 되돌릴 원본이 없다. 지우지 않고 사람에게 알린다."""
+        edited, added = self._changed_since(paths, before)
         if added:
             # 스테이징만 된 새 파일은 풀어 둔다(파일은 그대로)
             self._run_git(*self.LITERAL_PATHS, "reset", "-q", "--", *added)
@@ -829,17 +845,27 @@ class StepExecutor:
             self._block_phase(f"review: 고정 AC 경로에 커밋되지 않은 변경이 있어 수정 세션을 돌리지 않았다({', '.join(dirty)}). "
                               "파일은 그대로 두었다. 커밋하거나 되돌린 뒤 다시 실행한다")
         before = self._run_git("rev-parse", "HEAD").stdout.strip()
+        # 세션을 시작한 커밋을 먼저 남긴다. 세션 도중에 이 실행이 죽어도, 다시 실행할 때 무엇과 견줄지 안다.
+        self._note_fix_session(before)
         prompt = self._fix_prompt(result, fixed)
         with progress_indicator("리뷰 지적 수정"):
             output = self._wait_out_limit(lambda: self._output(self._run_claude(prompt)))
-        if is_usage_limited(output):
-            self._block_phase("review: 수정 세션이 사용량 한도로 limit_wait 안에 돌지 못했다. 한도가 풀린 뒤 다시 실행")
-        # 커밋하기 전에 되돌린다. 수정 세션이 고친 고정 AC가 커밋에 실리면 안 된다.
+        # 커밋하기 전에 되돌린다. 수정 세션이 고친 고정 AC가 커밋에 실리면 안 된다. 한도로 끊긴 세션도 같다:
+        # 여기서 그냥 나가면 세션이 스스로 커밋한 AC가 남고, 다시 실행할 때는 작업 폴더가 깨끗해 그 AC로 판정한다.
         reverted, added, error = self._undo_session_edits(fixed, before)
         if not error and added:
             error = (f"수정 세션이 고정 AC 경로에 새 파일을 만들었다: {', '.join(added)}. 되돌릴 원본이 없어 그대로 두었다"
-                     "(수정 커밋에는 넣지 않는다). 필요 없으면 지우고, 인수 테스트로 둘 것이면 오케스트레이터가 확인해 커밋한 뒤 "
-                     "다시 실행한다")
+                     "(수정 커밋에는 넣지 않는다). 필요 없으면 지우고, 인수 테스트로 둘 것이면 오케스트레이터가 확인해 커밋하고 "
+                     f"{self._fix_session_file()}을 지운 뒤 다시 실행한다")
+        if is_usage_limited(output):
+            # 세션이 남긴 다른 변경은 지금까지처럼 작업 폴더에 둔다. 세션이 스스로 커밋한 AC를 되돌린 것만 커밋한다
+            # (작업 폴더에만 두면 다시 실행할 때 사람이 고치던 AC로 보여 거기서 멈춘다).
+            if reverted:
+                self._run_git(*self.LITERAL_PATHS, "commit", "-m", self.FIX_MSG.format(phase=self._phase_name),
+                              "--", *reverted)
+            self._forget_fix_session_if_undone(fixed, before)
+            self._block_phase("review: 수정 세션이 사용량 한도로 limit_wait 안에 돌지 못했다. 한도가 풀린 뒤 다시 실행"
+                              + (f". {error}" if error else ""))
         if not error:
             failed = self._failed_acs()
             if failed:
@@ -849,9 +875,35 @@ class StepExecutor:
         self._run_git("add", "-A", "--", ".", *(f":(exclude,literal){path}" for path in added))
         if self._run_git("diff", "--cached", "--quiet").returncode != 0:
             self._run_git("commit", "-m", self.FIX_MSG.format(phase=self._phase_name))
+        self._forget_fix_session_if_undone(fixed, before)
         if error:
             # 수정은 커밋해 둔다. 작업 폴더에 남기면 다시 실행할 때의 리뷰와 완료 커밋에 섞인다.
             self._block_phase(f"review: 리뷰 수정 뒤 {error}")
+
+    def _fix_session_file(self) -> Optional[Path]:
+        """수정 세션을 시작한 커밋을 적어 두는 파일(FIX_SESSION_FILE). git 저장소가 아니면 None."""
+        marker = phase_marker.marker_path(Path(self._root), self._phase_dir_name)
+        return marker.with_name(self.FIX_SESSION_FILE.format(phase=self._phase_dir_name)) if marker else None
+
+    def _note_fix_session(self, commit: str) -> None:
+        path = self._fix_session_file()
+        if path:
+            path.write_text(f"{commit}\n")
+
+    def _unfinished_fix_session(self) -> str:
+        """뒷정리 없이 끝난 수정 세션이 시작한 커밋. 없으면 빈 문자열."""
+        path = self._fix_session_file()
+        try:
+            return path.read_text().strip() if path else ""
+        except OSError:
+            return ""
+
+    def _forget_fix_session_if_undone(self, fixed: list, before: str) -> None:
+        """고정 AC가 세션을 시작한 커밋 그대로임을 확인했으면 그 세션의 기록을 지운다. 달라진 것이 남았으면 둔다
+        (다시 실행할 때 거기서 멈춘다)."""
+        path = self._fix_session_file()
+        if path and self._changed_since(fixed, before) == ([], []):
+            path.unlink(missing_ok=True)
 
     def _block_phase(self, reason: str):
         index = self._read_json(self._index_file)
@@ -894,11 +946,21 @@ class StepExecutor:
     def _check_fixed_ac_on_rerun(self):
         """막힌 phase를 다시 실행할 때 리뷰 전에 고정 AC를 본다. 막힌 사이에 사람이 고친 것도 수정 세션의 커밋과 같은 기준을
         지나고, AC 때문에 막혔던 phase가 그대로 다시 실행돼 검증 리뷰만 통과하고 완료되는 길도 여기서 막힌다.
-        여기서는 아무것도 되돌리지 않는다. 지금 작업 폴더에 있는 변경은 사람이 한 것이라, 되돌리면 그 작업이 사라진다."""
-        dirty = [path for _, path in self._uncommitted_in(self._fixed_ac_paths())]
+        여기서는 아무것도 되돌리지 않는다. 지금 있는 변경은 사람이 한 것일 수 있어, 되돌리면 그 작업이 사라진다."""
+        fixed = self._fixed_ac_paths()
+        dirty = [path for _, path in self._uncommitted_in(fixed)]
         if dirty:
             self._block_phase(f"review: 다시 실행했지만 고정 AC 경로에 커밋되지 않은 변경이 있다({', '.join(dirty)}). "
                               "파일은 그대로 두었다. AC를 고친 것이면 커밋하고, 아니면 되돌린 뒤 다시 실행한다")
+        session_base = self._unfinished_fix_session()
+        if session_base:
+            # 뒷정리 없이 끝난 수정 세션이 있다. 그 세션이 스스로 커밋한 AC 변경은 작업 폴더만 봐서는 보이지 않는다.
+            edited, added = self._changed_since(fixed, session_base)
+            if edited or added:
+                self._block_phase(f"review: 다시 실행했지만 끝까지 돌지 못한 수정 세션(시작 커밋 {session_base[:7]}) 뒤로 고정 AC가 "
+                                  f"달라져 있다({', '.join(edited + added)}). 파일은 그대로 두었다. 수정 세션이 바꾼 것이면 되돌려 "
+                                  f"커밋하고, 오케스트레이터가 고친 것이면 {self._fix_session_file()}을 지운 뒤 다시 실행한다")
+            self._fix_session_file().unlink(missing_ok=True)
         failed = self._failed_acs()
         if failed:
             self._block_phase(f"review: 다시 실행했지만 고정 AC 실패: {', '.join(failed)}")
@@ -912,7 +974,7 @@ class StepExecutor:
         # 리뷰 게이트에서 막힌 뒤의 재실행이면 앞 실행까지 쓴 리뷰 비용에서 이어 센다. 남은 지적을 검증하러 왔거나(previous),
         # 리뷰어가 모두 실패해 결과 없이 막혔던 경우다(최상위 blocked_reason은 _block_phase만 쓰고 _finalize가 지운다).
         # 그 밖에 처음부터 하는 리뷰는 0에서 센다. 예전에 끝난 리뷰의 비용을 더하지 않는다.
-        is_resumed = previous is not None or "blocked_reason" in index
+        is_resumed = previous is not None or "blocked_reason" in index or bool(self._unfinished_fix_session())
         cost = index.get(self.REVIEW_COST_KEY, 0) if is_resumed else 0
         if is_resumed:
             self._check_fixed_ac_on_rerun()

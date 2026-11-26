@@ -1318,8 +1318,9 @@ AC_STEP = {"step": 2, "name": "ui", "ac": "pytest tests/ac", "ac_files": ["tests
 def _git(diff_code=0, checkout_code=0, cat_code=0, head="head1"):
     codes = {("diff", "--quiet"): diff_code, ("checkout",): checkout_code, ("cat-file",): cat_code}
     def run(*args):
-        code = codes.get(args[:2], codes.get(args[:1], 0))
-        return subprocess.CompletedProcess(["git", *args], code, head + "\n" if args[0] == "rev-parse" else "", "")
+        command = tuple(arg for arg in args if arg != "--literal-pathspecs")   # 하위 명령 앞의 전역 옵션
+        code = codes.get(command[:2], codes.get(command[:1], 0))
+        return subprocess.CompletedProcess(["git", *args], code, head + "\n" if command[0] == "rev-parse" else "", "")
     return MagicMock(side_effect=run)
 
 
@@ -1344,7 +1345,7 @@ class TestFixedAc:
         with _ac_run():
             err = executor._verify_ac(AC_STEP, "start")
         assert "tests/ac/test_ui.py" in err
-        executor._run_git.assert_any_call("checkout", "start", "--", "tests/ac/test_ui.py")
+        executor._run_git.assert_any_call("--literal-pathspecs", "checkout", "start", "--", "tests/ac/test_ui.py")
 
     def test_failing_ac_reports_its_output(self, executor):
         executor._run_git = _git()
@@ -1426,7 +1427,7 @@ class TestFixedAc:
         with _ac_run(0):
             status, _ = executor._judge_attempt(AC_STEP, "start", True)
         assert status == "error"
-        executor._run_git.assert_any_call("checkout", "start", "--", "tests/ac/test_ui.py")
+        executor._run_git.assert_any_call("--literal-pathspecs", "checkout", "start", "--", "tests/ac/test_ui.py")
 
     def test_failed_restore_is_reported(self, executor):
         executor._run_git = _git(diff_code=1, checkout_code=1)
@@ -1447,6 +1448,23 @@ class TestFixedAc:
         with patch.object(executor, "_run_claude", return_value=subprocess.CompletedProcess("c", 0, "{}", "")) as rc:
             executor._invoke_claude(AC_STEP, "preamble")
         assert "tests/ac/test_ui.py" in rc.call_args.args[0]
+
+    def test_prompt_names_the_folders_whose_other_files_are_fixed_ac_too(self, executor, phase_dir):
+        # 목록에 없는 인수 테스트 폴더를 알리지 않으면 worker가 거기에 파일을 만들거나 고쳐도 step은 끝나고,
+        # 다 돈 뒤에야 --watch가 그 phase를 합치지 않는다. AC가 없는 step의 worker에게도 알린다.
+        (phase_dir / "step2.md").write_text("# Step 2")
+        executor._config = {**executor._config, "fixed_ac_paths": ["acceptance/"]}
+        for step in (AC_STEP, {"step": 2, "name": "ui"}):
+            with patch.object(executor, "_run_claude", return_value=subprocess.CompletedProcess("c", 0, "{}", "")) as rc:
+                executor._invoke_claude(step, "preamble")
+            assert "- acceptance/\n" in rc.call_args.args[0] and "새 파일을 만들지 마라" in rc.call_args.args[0]
+
+    def test_prompt_has_no_fixed_ac_part_when_nothing_is_fixed(self, executor, phase_dir):
+        (phase_dir / "step2.md").write_text("# Step 2")
+        executor._config = {**executor._config, "fixed_ac_paths": []}
+        with patch.object(executor, "_run_claude", return_value=subprocess.CompletedProcess("c", 0, "{}", "")) as rc:
+            executor._invoke_claude({"step": 2, "name": "ui"}, "preamble")
+        assert "고정 AC" not in rc.call_args.args[0]
 
 
 AC_SCRIPT = "tests/ac/check.sh"
@@ -1530,6 +1548,21 @@ class TestFixedAcAfterReviewFix:
             "fix(mvp): address review findings", "", AC_SCRIPT]
         assert ac_repo("status", "--porcelain") == ""
 
+    def test_step_check_matches_a_fixed_ac_name_as_written_too(self, executor, ac_repo, tmp_project):
+        # step이 끝날 때의 확인도 같다. `[id].sh`를 패턴으로 읽으면 worker가 정상으로 고친 `i.sh`를 AC 수정으로 보고 되돌린다.
+        literal, lookalike = "tests/ac/[id].sh", "tests/ac/i.sh"
+        (tmp_project / literal).write_text("true\n")
+        (tmp_project / lookalike).write_text("true\n")
+        ac_repo("add", "-A")
+        ac_repo("commit", "-q", "-m", "a fixed ac with brackets in its name")
+        base = ac_repo("rev-parse", "HEAD")
+        (tmp_project / lookalike).write_text("exit 0  # 고정 AC가 아니다\n")
+        assert executor._restore_ac_files({"step": 2, "name": "ui", "ac_files": [literal]}, base) is None
+        assert (tmp_project / lookalike).read_text() == "exit 0  # 고정 AC가 아니다\n"
+        (tmp_project / literal).write_text("exit 0\n")
+        assert "되돌림" in executor._restore_ac_files({"step": 2, "name": "ui", "ac_files": [literal]}, base)
+        assert (tmp_project / literal).read_text() == "true\n"
+
     def test_fixed_ac_whose_name_reads_as_a_pattern_is_matched_as_written(self, executor, ac_repo, tmp_project, phase_dir):
         # `[id].sh`를 git이 패턴으로 읽으면 `i.sh`·`d.sh`를 가리키고 정작 그 파일은 보지 않는다.
         literal, lookalike = "tests/ac/[id].sh", "tests/ac/i.sh"
@@ -1545,6 +1578,60 @@ class TestFixedAcAfterReviewFix:
         executor._fix_review_findings(_merged(blocking=1))
         assert (tmp_project / literal).read_text() == "true\n"
         assert ac_repo("show", "--name-only", "--format=", "HEAD").splitlines() == [lookalike]
+
+    @staticmethod
+    def _commits_a_weakened_ac_then_hits_the_limit(tmp_project, ac_repo):
+        """수정 세션 대역: 고정 AC를 느슨하게 고쳐 스스로 커밋한 뒤 사용량 한도로 끝난다."""
+        def session(prompt):
+            (tmp_project / AC_SCRIPT).write_text("exit 0\n")
+            ac_repo("commit", "-q", "-am", "wip by the session itself")
+            return subprocess.CompletedProcess("claude", 1, "", "Claude AI usage limit reached|1760000000")
+        return MagicMock(side_effect=session)
+
+    def test_session_cut_off_by_the_limit_does_not_leave_its_ac_commit_behind(self, executor, ac_repo, tmp_project):
+        # 한도로 끊긴 세션도 그 세션이다. 여기서 되돌리지 않고 나가면, 다시 실행할 때는 작업 폴더가 깨끗해서
+        # 세션이 커밋한 느슨한 AC로 판정하고 검증 리뷰만 통과하면 완료가 된다.
+        executor._config["timeouts_sec"]["limit_wait"] = 0
+        (tmp_project / "src.txt").write_text("new\n")   # 원래 AC에 실패하는 구현
+        ac_repo("commit", "-q", "-am", "an implementation the fixed ac rejects")
+        executor._run_claude = self._commits_a_weakened_ac_then_hits_the_limit(tmp_project, ac_repo)
+        with pytest.raises(SystemExit) as exc:
+            executor._fix_review_findings(_merged(blocking=1))
+        assert exc.value.code == 2 and "사용량 한도" in _blocked_reason(executor)
+        assert ac_repo("show", f"HEAD:{AC_SCRIPT}") == "grep -q old src.txt"
+
+        (executor._phase_dir / "review.json").write_text(json.dumps(_merged(blocking=1)))
+        with patch.object(ex.review, "run_review", return_value=_merged()) as run_review, \
+             pytest.raises(SystemExit) as exc:
+            executor._review_phase()   # 다시 실행: 원래 AC로 판정하므로 막힌다
+        assert exc.value.code == 2 and not run_review.called
+        assert "고정 AC 실패" in _blocked_reason(executor)
+
+    def test_rerun_after_a_session_that_never_got_to_clean_up_stops_at_its_ac_commit(self, executor, ac_repo, tmp_project):
+        # 세션 도중에 execute.py가 죽으면 되돌릴 기회가 없었다. 세션을 시작한 커밋을 index.json에 남겨 두었다가,
+        # 다시 실행할 때 그 뒤로 고정 AC가 달라졌으면 멈춘다. 되돌리지는 않는다(사람이 그 사이에 고쳤을 수도 있다).
+        mark = executor._fix_session_file()
+        mark.write_text(ac_repo("rev-parse", "HEAD") + "\n")
+        (executor._phase_dir / "review.json").write_text(json.dumps(_merged(blocking=1)))
+        (tmp_project / AC_SCRIPT).write_text("exit 0\n")
+        ac_repo("commit", "-q", "-am", "wip by the session that was killed")
+        session_commit = ac_repo("rev-parse", "HEAD")
+        with patch.object(ex.review, "run_review") as run_review, pytest.raises(SystemExit) as exc:
+            executor._review_phase()
+        assert exc.value.code == 2 and not run_review.called
+        assert AC_SCRIPT in _blocked_reason(executor) and str(mark) in _blocked_reason(executor)
+        assert (tmp_project / AC_SCRIPT).read_text() == "exit 0\n"
+
+        ac_repo("revert", "--no-edit", session_commit)   # 사람이 그 커밋을 되돌렸다
+        with patch.object(ex.review, "run_review", return_value=_merged()) as run_review:
+            executor._review_phase()
+        assert run_review.called and not mark.exists()
+
+    def test_fix_round_that_ends_cleanly_leaves_no_session_mark(self, executor, ac_repo, tmp_project):
+        executor._run_claude = _fix_session(tmp_project, **{AC_SCRIPT: "exit 0\n", "src.txt": "old, tidied\n"})
+        executor._fix_review_findings(_merged(blocking=1))
+        assert not executor._fix_session_file().exists()
+        assert ac_repo("status", "--porcelain") == ""   # 기록은 git 폴더에 있어 작업 폴더에 흔적을 남기지 않는다
 
     def test_fix_that_passes_only_with_an_edited_ac_blocks_the_phase(self, executor, ac_repo, tmp_project):
         # 수정이 동작을 바꾸고 AC도 거기에 맞춰 고쳤다. AC를 되돌리면 실패한다. 맞는 쪽이 어느 것인지는 사람이 정한다.
