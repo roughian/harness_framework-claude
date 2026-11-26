@@ -18,6 +18,7 @@ Exit code: 0 차단 이슈 없음 / 3 P0·P1 있음 / 1 리뷰를 돌리지 못�
 """
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -30,6 +31,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime
 from fnmatch import fnmatch
 from pathlib import Path
@@ -670,11 +672,46 @@ def load_result(head: str) -> Optional[dict]:
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
 
+@contextmanager
+def _passed_file_locked():
+    """통과 기록 파일을 고치는 동안 쥐는 잠금. 병렬 phase의 리뷰들이 이 파일을 함께 쓴다. 줄을 지우려면 파일을 다시 써야
+    하는데, 잠그지 않으면 읽은 뒤 다시 쓰기 전에 다른 리뷰가 덧붙인 통과 기록이 사라진다. 읽기만 하는 쪽(is_passed)은
+    잠그지 않는다. 다시 쓸 때 파일을 통째로 바꿔치기하므로 쓰다 만 내용을 읽지 않는다."""
+    PASSED_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(PASSED_FILE.with_name(PASSED_FILE.name + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # 파일을 닫을 때 풀린다
+        yield
+
+
 def record_passed(base: str, head: str):
-    if not is_passed(base, head):
-        PASSED_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with PASSED_FILE.open("a") as f:
-            f.write(" ".join(filter(None, [base, head, range_patch_id(base, head)])) + "\n")
+    if is_passed(base, head):
+        return
+    line = " ".join(filter(None, [base, head, range_patch_id(base, head)])) + "\n"
+    # 파일은 잠근 뒤에 연다. 먼저 열면 그 사이에 바꿔치기된 옛 파일에 덧붙인다.
+    with _passed_file_locked(), PASSED_FILE.open("a") as f:
+        f.write(line)
+
+
+def _is_record_of(parts: list, head: str, patch_id: str) -> bool:
+    """통과 기록 한 줄('리뷰 기준 커밋 head [patch-id]')이 이 head의 것이거나 같은 변경 내용의 것인가."""
+    return (len(parts) >= 2 and parts[1] == head) or (bool(patch_id) and len(parts) == 3 and parts[2] == patch_id)
+
+
+def revoke_passed(base: str, head: str):
+    """head의 통과 기록을 지운다. 통과했던 커밋을 다시 리뷰해 차단으로 끝났으면 예전 통과는 더는 그 커밋의 결과가 아니다.
+    남겨 두면 통과 기록만 보는 쪽(run_phases의 merge, pre-push)이 보관된 결과는 차단인 커밋을 통과로 믿는다.
+    head가 같은 줄과, base..head와 변경 내용(patch-id)이 같은 줄을 지운다. 뒤의 것은 rebase 전 커밋의 기록이고,
+    남으면 같은 diff라는 이유로 다시 통과가 된다. base가 비었으면(범위의 시작을 모름) head가 같은 줄만 지운다."""
+    if not PASSED_FILE.exists():
+        return
+    patch_id = range_patch_id(base, head) if base else ""
+    with _passed_file_locked():
+        lines = PASSED_FILE.read_text().splitlines()
+        kept = [line for line in lines if not _is_record_of(line.split(), head, patch_id)]
+        if len(kept) != len(lines):
+            tmp = PASSED_FILE.with_name(PASSED_FILE.name + ".tmp")
+            tmp.write_text("".join(f"{line}\n" for line in kept))
+            os.replace(tmp, PASSED_FILE)
 
 
 # ---------- 실행 ----------
@@ -732,6 +769,15 @@ def _run_reviewers(reviewers: dict, prompt: str, timeout_sec: int, work_dir: Opt
             shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def _range_start(base: str, head: str) -> str:
+    """리뷰한 범위가 시작하는 커밋(base와 head가 갈라진 곳). 구하지 못하면 빈 문자열.
+    차단으로 끝난 리뷰는 이것을 구하지 못해도 차단 결과를 돌려줘야 한다(예외로 끝나면 리뷰 실패로 바뀐다)."""
+    try:
+        return merge_base(base, head)
+    except ReviewError:
+        return ""
+
+
 def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir: Optional[Path] = None,
                only: Optional[list] = None, head: Optional[str] = None, previous: Optional[dict] = None) -> dict:
     """리뷰를 돌려 병합 결과를 out에 쓰고 돌려준다. previous가 있으면 검증 리뷰다.
@@ -781,7 +827,10 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
     # 커밋되지 않은 변경이 섞인 리뷰는 커밋의 기록으로 남기지 않는다(PR 단계·pre-push가 그 커밋의 결과로 믿는다).
     if head or is_worktree_clean():
         archive_result(merged, reviewed_head)
-        if not merged["blocking"]:
+        # 그 커밋의 통과 기록이 방금 보관한 결과와 다른 말을 하지 않게 한다.
+        if merged["blocking"]:
+            revoke_passed(_range_start(base_commit, reviewed_head), reviewed_head)
+        else:
             record_passed(merge_base(base_commit, reviewed_head), reviewed_head)
     return merged
 

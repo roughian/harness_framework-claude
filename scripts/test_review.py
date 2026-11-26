@@ -6,6 +6,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -1239,6 +1240,70 @@ class TestStatusAndCache:
             rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work, only=["codex"])
         assert not rv.is_passed("b" * 40, HEAD_SHA)
 
+    def _review(self, tmp_path, findings):
+        work = tmp_path / "w"
+        work.mkdir(exist_ok=True)
+        runner, _ = _writer(work, {"codex": _result(findings)})
+        with patch.object(rv, "run_local", side_effect=runner):
+            return rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work, only=["codex"])
+
+    def test_blocked_review_takes_back_the_pass_the_commit_had(self, tmp_path):
+        # 통과했던 커밋을 다시 리뷰했더니 차단으로 끝났다. 보관된 결과는 차단으로 바뀌는데 통과 기록이 남으면,
+        # 통과 기록만 보는 쪽(자동 merge, pre-push)은 그 커밋을 통과로 믿는다.
+        self._review(tmp_path, [])
+        assert rv.is_passed("b" * 40, HEAD_SHA)
+        self._review(tmp_path, [_finding(priority=0)])
+        assert rv.load_result(HEAD_SHA)["blocking"] == 1
+        assert not rv.is_passed("b" * 40, HEAD_SHA)
+
+    def test_pass_is_recorded_again_when_a_later_review_passes(self, tmp_path):
+        self._review(tmp_path, [_finding(priority=0)])
+        self._review(tmp_path, [])
+        assert rv.is_passed("b" * 40, HEAD_SHA)
+
+    def test_taking_a_pass_back_leaves_other_commits_alone(self):
+        other = "e" * 40
+        rv.record_passed("b" * 40, HEAD_SHA)
+        rv.record_passed("b" * 40, other)
+        rv.revoke_passed("b" * 40, HEAD_SHA)
+        assert not rv.is_passed("b" * 40, HEAD_SHA) and rv.is_passed("b" * 40, other)
+
+    def test_blocked_review_of_uncommitted_changes_leaves_the_commits_pass(self, tmp_path, monkeypatch):
+        # 커밋되지 않은 변경이 섞인 리뷰는 그 커밋의 결과가 아니다. 그 커밋의 통과 기록도 건드리지 않는다.
+        rv.record_passed("b" * 40, HEAD_SHA)
+        monkeypatch.setattr(rv, "is_worktree_clean", lambda: False)
+        assert self._review(tmp_path, [_finding(priority=0)])["blocking"] == 1
+        assert rv.is_passed("b" * 40, HEAD_SHA)
+
+    def test_blocked_review_stays_a_blocked_result_when_the_range_start_is_unknown(self, tmp_path, monkeypatch):
+        # 범위의 시작을 구하지 못해도(이력이 이어지지 않는 base) 차단 결과는 차단 결과로 돌려주고, 그 커밋의 통과 기록은 지운다.
+        rv.record_passed("b" * 40, HEAD_SHA)
+
+        def no_merge_base(a, b):
+            raise rv.ReviewError("git merge-base 실패")
+
+        monkeypatch.setattr(rv, "merge_base", no_merge_base)
+        assert self._review(tmp_path, [_finding(priority=0)])["blocking"] == 1
+        assert not rv.is_passed("b" * 40, HEAD_SHA)
+
+    def test_pass_recorded_by_another_review_meanwhile_is_not_lost(self, monkeypatch):
+        # 병렬 phase의 리뷰들이 이 파일을 함께 쓴다. 줄을 지우려면 파일을 다시 써야 하는데, 읽은 뒤 다시 쓰기 전에
+        # 다른 리뷰가 덧붙인 통과 기록이 사라지면 통과한 phase가 통과하지 않은 것이 된다.
+        other = "e" * 40
+        rv.record_passed("b" * 40, HEAD_SHA)
+        recording = threading.Thread(target=rv.record_passed, args=("b" * 40, other))
+        replace = os.replace
+
+        def replace_while_another_review_records(src, dst):
+            recording.start()
+            recording.join(timeout=0.5)  # 함께 쓰는 것을 막지 않으면 여기서 덧붙이고, 아래 바꿔치기가 그 줄을 지운다
+            replace(src, dst)
+
+        monkeypatch.setattr(rv.os, "replace", replace_while_another_review_records)
+        rv.revoke_passed("b" * 40, HEAD_SHA)
+        recording.join()
+        assert rv.is_passed("b" * 40, other) and not rv.is_passed("b" * 40, HEAD_SHA)
+
     def test_dirty_worktree_is_not_cached(self, tmp_path, monkeypatch):
         monkeypatch.setattr(rv, "is_worktree_clean", lambda: False)
         work = tmp_path / "w"
@@ -1342,6 +1407,19 @@ class TestPassedSurvivesRebase:
         new_base = self._commit(git, tmp_path, "unrelated.py", "y = 2\n")
         rebased = self._commit(git, tmp_path, "f.py", "x = 1\n")
         assert rv.is_passed(new_base, rebased)
+
+    def test_taking_a_pass_back_also_drops_the_record_the_rebased_range_went_by(self, tmp_path, monkeypatch):
+        # rebase 뒤의 커밋은 옛 커밋의 기록과 변경 내용이 같아 통과로 본다. 그 커밋이 차단으로 끝났는데 옛 기록이 남으면
+        # 같은 diff라는 이유로 다시 통과가 된다.
+        git = self._repo(tmp_path, monkeypatch)
+        base = git("rev-parse", "HEAD")
+        rv.record_passed(base, self._commit(git, tmp_path, "f.py", "x = 1\n"))
+        git("checkout", "-q", "-b", "other", base)
+        new_base = self._commit(git, tmp_path, "unrelated.py", "y = 2\n")
+        rebased = self._commit(git, tmp_path, "f.py", "x = 1\n")
+        assert rv.is_passed(new_base, rebased)
+        rv.revoke_passed(new_base, rebased)
+        assert not rv.is_passed(new_base, rebased)
 
     def test_changed_diff_after_rebase_is_not_passed(self, tmp_path, monkeypatch):
         git = self._repo(tmp_path, monkeypatch)
