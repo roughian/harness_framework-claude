@@ -313,7 +313,7 @@ def merge_phase(root: Path, name: str, worktree: Path, target: str,
         # (차단으로 끝난 결과는 어느 범위를 봤든 고칠 것이 남았다는 뜻이라 위에서 먼저 걸렀다.)
         seen_from = reviewed_from(root, result, head)
         if not seen_from:
-            return (f"그 커밋의 리뷰 결과가 어느 범위를 본 것인지 알 수 없다(기준 커밋이 남아 있지 않다). "
+            return (f"그 커밋의 리뷰 결과가 어느 범위를 본 것인지 알 수 없다(기준 커밋이 남아 있지 않거나 이 저장소에 없다). "
                     f"합치려는 범위({start[:7]}..{head[:7]})를 본 결과인지 {kept}을 확인하고 사람이 정한다")
         if seen_from != start and not _is_ancestor(root, seen_from, start):
             return (f"그 커밋의 리뷰 결과는 합치려는 범위와 다른 범위를 본 것이다(리뷰한 범위 {seen_from[:7]}..{head[:7]}, "

@@ -845,6 +845,24 @@ class TestMergePhase:
         assert error and "범위" in error and f"{head}.json" in error
         assert not (pipeline / "src" / "a.txt").exists()
 
+    def test_review_based_on_a_commit_this_repository_does_not_have_is_left_for_a_person(self, pipeline):
+        wt, _, head = self._two_commit_phase(pipeline)
+        rp.review.archive_result(_kept_review("0" * 40, head), head)
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert error and "범위" in error and f"{head}.json" in error
+        assert not (pipeline / "src" / "a.txt").exists()
+
+    def test_commit_with_no_history_in_common_with_the_target_is_not_merged(self, pipeline, monkeypatch):
+        # 통과 기록을 확인한 뒤에 합치려는 범위의 시작을 다시 구한다. 그것을 구하지 못하면 무엇을 합치는지 모르는 것이다.
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a")
+        empty_tree = _git(pipeline, "hash-object", "-t", "tree", "-w", "/dev/null").strip()
+        stray = _git(pipeline, "commit-tree", empty_tree, "-m", "unrelated").strip()
+        monkeypatch.setattr(rp, "reviewed_tip", lambda root, name, target: stray)
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert error and "갈라진 커밋" in error
+        assert not (pipeline / "src" / "a.txt").exists()
+
     def test_older_result_whose_base_is_a_commit_is_still_read(self, pipeline):
         # 기준 커밋을 따로 남기기 전의 결과다. worktree로 띄운 phase는 base가 시작 커밋의 해시라 범위를 알 수 있다.
         wt, _, head = self._two_commit_phase(pipeline)
@@ -939,7 +957,10 @@ class TestMergePhase:
 
     @pytest.mark.parametrize("definition", [
         "{",                                                              # JSON이 아니다
+        "[]",                                                             # 정의가 아니라 목록이다
         json.dumps({"phase": "a"}),                                       # steps가 없다
+        json.dumps({"phase": "a", "steps": {"0": {"ac_files": [AC_FILE]}}}),
+        json.dumps({"phase": "a", "steps": ["step 0"]}),
         json.dumps({"phase": "a", "steps": [{"ac_files": AC_FILE}]}),     # 목록이 아니라 글자 하나
         json.dumps({"phase": "a", "steps": [{"ac_files": [AC_FILE, 3]}]}),
         None,                                                             # 파일이 없다
