@@ -27,15 +27,18 @@ def _touch(project, *paths):
         path.write_text("// x\n")
 
 
-def _decision(project, rel_or_abs, *, as_relative=False):
+def _verdict(project, rel_or_abs, *, as_relative=False):
+    """훅이 낸 판정(hookSpecificOutput). 아무것도 내지 않았으면(통과) 빈 dict."""
     target = rel_or_abs if as_relative or str(rel_or_abs).startswith("/") else str(project / rel_or_abs)
     r = subprocess.run([str(HOOK)], input=json.dumps({"tool_input": {"file_path": target}}),
                        capture_output=True, text=True, cwd=project,
                        env={"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "CLAUDE_PROJECT_DIR": str(project)})
     assert r.returncode == 0, r.stderr
-    if not r.stdout.strip():
-        return "allow"
-    return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"]
+    return json.loads(r.stdout)["hookSpecificOutput"] if r.stdout.strip() else {}
+
+
+def _decision(project, rel_or_abs, *, as_relative=False):
+    return _verdict(project, rel_or_abs, as_relative=as_relative).get("permissionDecision", "allow")
 
 
 @pytest.mark.parametrize("path", [
@@ -52,6 +55,19 @@ def test_implementation_without_a_test_is_denied(project, path):
 
 def test_relative_path_is_judged_the_same_way(project):
     assert _decision(project, "src/lib/pay.ts", as_relative=True) == "deny"
+
+
+@pytest.mark.parametrize("path,name", [
+    ("src/lib/pay.ts", "pay"),
+    # 셸이나 jq가 풀어 버릴 수 있는 글자가 든 이름도 그대로 나온다
+    ("src/pages/[id].tsx", "[id]"),
+    ("src/lib/it's $HOME.ts", "it's $HOME"),
+])
+def test_denial_names_the_file_and_the_test_to_write(project, path, name):
+    # 막힌 세션이 이 문구만 보고 다음 할 일을 정한다. 이름이 빠지면 어느 파일의 테스트를 써야 하는지 알 수 없다.
+    reason = _verdict(project, path)["permissionDecisionReason"]
+    assert f"'{name}'에 대한 테스트 파일이 존재하지 않습니다" in reason
+    assert f"{name}.test.ts" in reason
 
 
 @pytest.mark.parametrize("source,test", [

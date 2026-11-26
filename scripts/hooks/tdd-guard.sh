@@ -125,11 +125,13 @@ case "$NAME" in
     fi
 
     if [ "$TEST_FOUND" = false ]; then
-      jq -n --arg name "$BASENAME" '{
+      # 문구는 셸에서 만들어 값으로 넘긴다. jq 프로그램 안에 작은따옴표를 쓰면 셸의 따옴표가 거기서 닫혀 이름이 빠진다.
+      REASON="TDD GUARD: '${BASENAME}'에 대한 테스트 파일이 존재하지 않습니다. 구현 코드를 작성하기 전에 테스트를 먼저 작성하세요. (테스트 파일 예: ${BASENAME}.test.ts)"
+      jq -n --arg reason "$REASON" '{
         hookSpecificOutput: {
           hookEventName: "PreToolUse",
           permissionDecision: "deny",
-          permissionDecisionReason: ("TDD GUARD: '" + $name + "'에 대한 테스트 파일이 존재하지 않습니다. 구현 코드를 작성하기 전에 테스트를 먼저 작성하세요. (테스트 파일 예: " + $name + ".test.ts)")
+          permissionDecisionReason: $reason
         }
       }'
     fi
