@@ -555,16 +555,24 @@ class StepExecutor:
                 failed.append(f"step {step['step']} {step['name']}({step['ac']})")
         return failed
 
-    def _undo_session_edits(self, paths: list) -> tuple:
+    def _undo_session_edits(self, paths: list, before: str) -> tuple:
         """방금 돈 수정 세션이 고정 AC 경로에서 바꾼 것을 되돌린다. (되돌린 파일, 되돌릴 수 없는 새 파일, 에러)를 돌려준다.
-        세션 전에는 이 경로에 커밋되지 않은 변경이 없었으므로(_fix_review_findings가 확인한다) 지금 보이는 변경은 모두
-        세션이 만든 것이다. 새 파일은 지우지 않는다: 커밋에서 빼고 사람에게 알린다."""
-        touched = self._uncommitted_in(paths)
-        added = [path for state, path in touched if state == "??" or "A" in state]
-        edited = [path for _, path in touched if path not in added]
+        before는 세션을 시작한 커밋이다. 그때 이 경로에 커밋되지 않은 변경이 없었으므로(_fix_review_findings가 확인한다)
+        그 커밋과 달라진 것은 모두 세션이 만든 것이다. 작업 폴더의 변경만 보지 않고 그 커밋과 견준다: 세션이 스스로
+        커밋해 버리면 작업 폴더는 깨끗하다. 새 파일은 되돌릴 원본이 없다. 지우지 않고 사람에게 알린다."""
+        if not paths:
+            return [], [], None
+        # -z: "상태\0경로\0…"로 낸다. --no-renames: 이름을 바꾼 것은 지움과 새 파일로 따로 낸다.
+        fields = [field for field in self._run_git("diff", "--name-status", "--no-renames", "-z", before, "--",
+                                                   *paths).stdout.split("\0") if field]
+        changed = list(zip(fields[0::2], fields[1::2]))
+        untracked = [path for path in self._run_git("ls-files", "--others", "--exclude-standard", "-z", "--",
+                                                    *paths).stdout.split("\0") if path]
+        added = [path for state, path in changed if state.startswith("A")] + untracked
+        edited = [path for state, path in changed if not state.startswith("A")]
         if added:
-            self._run_git("reset", "-q", "--", *added)  # 세션이 스테이징했으면 풀어 둔다(파일은 그대로)
-        if edited and self._run_git("checkout", "HEAD", "--", *edited).returncode != 0:
+            self._run_git("reset", "-q", "--", *added)  # 스테이징만 된 새 파일은 풀어 둔다(파일은 그대로)
+        if edited and self._run_git("checkout", before, "--", *edited).returncode != 0:
             return [], added, f"수정 세션이 고친 고정 AC를 되돌리지 못했다: {', '.join(edited)}. 사람이 확인한다"
         if edited:
             print(f"  ! 수정 세션이 고친 고정 AC를 되돌렸다: {', '.join(edited)}")
@@ -815,16 +823,18 @@ class StepExecutor:
         if dirty:
             self._block_phase(f"review: 고정 AC 경로에 커밋되지 않은 변경이 있어 수정 세션을 돌리지 않았다({', '.join(dirty)}). "
                               "파일은 그대로 두었다. 커밋하거나 되돌린 뒤 다시 실행한다")
+        before = self._run_git("rev-parse", "HEAD").stdout.strip()
         prompt = self._fix_prompt(result, fixed)
         with progress_indicator("리뷰 지적 수정"):
             output = self._wait_out_limit(lambda: self._output(self._run_claude(prompt)))
         if is_usage_limited(output):
             self._block_phase("review: 수정 세션이 사용량 한도로 limit_wait 안에 돌지 못했다. 한도가 풀린 뒤 다시 실행")
         # 커밋하기 전에 되돌린다. 수정 세션이 고친 고정 AC가 커밋에 실리면 안 된다.
-        reverted, added, error = self._undo_session_edits(fixed)
+        reverted, added, error = self._undo_session_edits(fixed, before)
         if not error and added:
-            error = (f"수정 세션이 고정 AC 경로에 새 파일을 만들었다: {', '.join(added)}. 커밋하지 않고 그대로 두었다. "
-                     "필요 없으면 지우고, 인수 테스트로 둘 것이면 오케스트레이터가 확인해 커밋한 뒤 다시 실행한다")
+            error = (f"수정 세션이 고정 AC 경로에 새 파일을 만들었다: {', '.join(added)}. 되돌릴 원본이 없어 그대로 두었다"
+                     "(수정 커밋에는 넣지 않는다). 필요 없으면 지우고, 인수 테스트로 둘 것이면 오케스트레이터가 확인해 커밋한 뒤 "
+                     "다시 실행한다")
         if not error:
             failed = self._failed_acs()
             if failed:

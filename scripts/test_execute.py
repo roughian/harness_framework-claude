@@ -616,9 +616,10 @@ def git_log(executor):
         calls.append(args)
         if args[:2] == ("diff", "--cached"):
             return MagicMock(returncode=1, stdout="", stderr="")
-        if args[0] == "status":
-            return MagicMock(returncode=0, stdout="", stderr="")   # 커밋되지 않은 변경 없음
-        return MagicMock(returncode=0, stdout="abc1234\n", stderr="")
+        # 커밋을 묻는 명령에만 해시로 답한다. 목록을 내는 명령(status, ls-files, diff --name-status)은 빈 목록이다:
+        # 고정 AC 경로에 바뀐 것이 없는 작업 폴더.
+        is_commit_query = args[0] in ("rev-parse", "merge-base")
+        return MagicMock(returncode=0, stdout="abc1234\n" if is_commit_query else "", stderr="")
 
     executor._run_git = fake_git
     return calls
@@ -1503,6 +1504,22 @@ class TestFixedAcAfterReviewFix:
         executor._fix_review_findings(_merged(blocking=1))
         assert ac_repo("show", "--name-only", "--format=", "HEAD").splitlines() == ["src.txt"]
         assert (tmp_project / AC_UNLISTED).read_text() == "test -f src.txt\n"
+
+    def test_fixed_ac_the_session_committed_by_itself_is_put_back_too(self, executor, ac_repo, tmp_project):
+        # 커밋하지 말라고 해도 세션이 스스로 커밋할 수 있다. 작업 폴더만 보면 깨끗해서 고친 AC가 그대로 남는다.
+        # 세션을 시작한 커밋과 견줘서, 그 뒤에 고정 AC가 달라졌으면 어떻게 달라졌든 되돌린다.
+        def session(prompt):
+            (tmp_project / AC_SCRIPT).write_text("exit 0\n")
+            (tmp_project / "src.txt").write_text("old, tidied\n")
+            ac_repo("commit", "-q", "-am", "wip by the session itself")
+            return subprocess.CompletedProcess("claude", 0, "{}", "")
+
+        executor._run_claude = MagicMock(side_effect=session)
+        executor._fix_review_findings(_merged(blocking=1))
+        assert (tmp_project / AC_SCRIPT).read_text() == "grep -q old src.txt\n"
+        assert ac_repo("show", "--name-only", "--format=%s", "HEAD").splitlines() == [
+            "fix(mvp): address review findings", "", AC_SCRIPT]
+        assert ac_repo("status", "--porcelain") == ""
 
     def test_fix_that_passes_only_with_an_edited_ac_blocks_the_phase(self, executor, ac_repo, tmp_project):
         # 수정이 동작을 바꾸고 AC도 거기에 맞춰 고쳤다. AC를 되돌리면 실패한다. 맞는 쪽이 어느 것인지는 사람이 정한다.
