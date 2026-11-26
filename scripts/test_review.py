@@ -64,6 +64,7 @@ def _is_gone(pid: int) -> bool:
 REAL_REVIEW_LESSONS = rv.review_lessons  # autouse가 막아 두므로 TestReviewLessons가 원본을 쓴다
 REAL_BASE_RUBRIC = rv.base_rubric  # autouse가 막아 두므로 TestBaseRubric이 원본을 쓴다
 REAL_RESOLVE_COMMIT = rv.resolve_commit  # autouse가 고정값으로 바꿔 두므로 실제 저장소로 보는 테스트가 원본을 쓴다
+REAL_MERGE_BASE, REAL_COMMIT_SUBJECTS, REAL_CHANGED_LINES = rv.merge_base, rv.commit_subjects, rv.changed_lines
 REAL_PASSED_FILE, REAL_RESULTS_DIR = rv.PASSED_FILE, rv.RESULTS_DIR  # autouse가 임시 폴더로 바꾸기 전의 실제 위치
 
 
@@ -1138,6 +1139,62 @@ class TestReviewBase:
         result, prompt = run("main")
         assert (result["base"], result["base_commit"]) == ("main", self.MAIN)
         assert f"# REVIEW read at {self.MAIN}" in prompt
+
+    def test_first_review_hands_git_only_the_commits_it_resolved_at_the_start(self, tmp_path, monkeypatch):
+        # 기준과 대상을 이름으로 받아도 git에 넘기는 것은 시작할 때 푼 커밋이다. 이름을 넘기면 리뷰가 도는 동안
+        # 그 브랜치가 움직였을 때 리뷰어 선택·의도·LESSONS·diff가 저마다 다른 범위를 본다.
+        monkeypatch.setattr(rv, "resolve_commit", lambda ref: {**self.COMMITS, "feat": HEAD_SHA}.get(ref, ref))
+        monkeypatch.setattr(rv, "base_rubric", lambda base: f"# REVIEW read at {base}\n")
+        asked = []
+        monkeypatch.setattr(rv, "changed_lines", lambda diff_range: asked.append(diff_range) or {"src/big.ts": 500})
+        monkeypatch.setattr(rv, "commit_subjects", lambda base, head: asked.append((base, head)) or ["feat: x"])
+        monkeypatch.setattr(rv, "review_lessons", lambda base, head: asked.append((base, head)) or [])
+        seen = {}
+
+        def fake_run(reviewers, prompt, timeout, work_dir):
+            seen["prompt"] = prompt
+            return {"codex": _result()}, {}, {}
+
+        monkeypatch.setattr(rv, "_run_reviewers", fake_run)
+        result = rv.run_review("main", tmp_path / "out.json", config=self.CONFIG, head="feat")
+        assert asked == [f"{self.MAIN}...{HEAD_SHA}", (self.MAIN, HEAD_SHA), (self.MAIN, HEAD_SHA)]
+        prompt = seen["prompt"]
+        assert f"`git diff {self.MAIN}...{HEAD_SHA}`" in prompt and f"`git show {HEAD_SHA}:<경로>`" in prompt
+        assert "git diff main" not in prompt and "feat:<경로>" not in prompt
+        # 사람이 읽는 값은 받은 이름 그대로 남긴다.
+        assert (result["base"], result["base_commit"], result["head"]) == ("main", self.MAIN, HEAD_SHA)
+
+    def test_first_review_keeps_its_range_when_the_base_branch_moves_meanwhile(self, tmp_path, monkeypatch):
+        """리뷰가 도는 동안 기준 브랜치가 움직였다(다른 phase가 그 브랜치에 합쳐졌다). 리뷰어가 프롬프트의 diff 명령을 돌리는
+        때는 움직인 뒤다. 프롬프트에 브랜치 이름을 주면 리뷰어는 줄어든 범위만 보는데 통과는 시작 때의 범위로 기록된다."""
+        for name, real in (("resolve_commit", REAL_RESOLVE_COMMIT), ("merge_base", REAL_MERGE_BASE),
+                           ("commit_subjects", REAL_COMMIT_SUBJECTS), ("changed_lines", REAL_CHANGED_LINES)):
+            monkeypatch.setattr(rv, name, real)
+        monkeypatch.setattr(rv, "ROOT", tmp_path)
+        git = lambda *a: subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *a], cwd=tmp_path,
+                                        check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q", "-b", "main")
+        git("commit", "-q", "--allow-empty", "-m", "base")
+        start = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-b", "feat")
+        for name in ("one.py", "two.py"):
+            (tmp_path / name).write_text("x = 1\n")
+            git("add", name)
+            git("commit", "-q", "-m", f"feat: {name}")
+        head = git("rev-parse", "HEAD")
+        seen = {}
+
+        def reviewer_that_reads_the_diff_after_the_branch_moved(reviewers, prompt, timeout, work_dir):
+            git("branch", "-f", "main", head)
+            diff_range = [part.removeprefix("git diff ") for part in prompt.split("`") if part.startswith("git diff ")][0]
+            seen["files"] = git("diff", "--name-only", diff_range).split()
+            return {"codex": _result()}, {}, {}
+
+        monkeypatch.setattr(rv, "_run_reviewers", reviewer_that_reads_the_diff_after_the_branch_moved)
+        result = rv.run_review("main", tmp_path / "out.json", config=self.CONFIG, head=head)
+        assert seen["files"] == ["one.py", "two.py"]
+        assert (result["base"], result["base_commit"]) == ("main", start)
+        assert rv.is_passed(start, head)
 
     def test_verify_review_keeps_the_base_of_the_review_it_follows(self, run):
         # 검증 리뷰를 다른 base로 불러도(명령줄 기본값 main, 그 사이 움직인 브랜치) 이전 리뷰의 기준 커밋으로 돈다.

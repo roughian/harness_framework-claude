@@ -798,21 +798,26 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
                only: Optional[list] = None, head: Optional[str] = None, previous: Optional[dict] = None) -> dict:
     """리뷰를 돌려 병합 결과를 out에 쓰고 돌려준다. previous가 있으면 검증 리뷰다.
     검증 리뷰는 인자 base를 쓰지 않고 이전 리뷰의 기준으로 돈다(previous_base). 부르는 쪽이 넘기는 브랜치 이름은
-    그 사이에 움직였을 수 있다."""
+    그 사이에 움직였을 수 있다.
+
+    기준과 대상은 시작할 때 한 번 커밋으로 풀고, 그 뒤로 git에 넘기는 것은 그 커밋뿐이다(리뷰어 선택, 커밋 제목, LESSONS,
+    프롬프트의 diff 명령, 통과로 기록하는 범위). 이름을 그대로 넘기면 리뷰가 도는 몇 분 사이에 그 브랜치가 움직였을 때
+    리뷰어가 본 범위와 통과로 기록한 범위가 달라진다. 결과의 base에는 받은 이름을 남긴다(사람이 읽는 값)."""
     config = config or cfg.load_config()
     if previous:
         base_commit = resolve_commit(previous_base(previous))
         base = previous.get("base") or base_commit
     else:
-        # 기준을 커밋으로 남긴다. 이름만 남기면 그 브랜치가 움직인 뒤의 검증 리뷰가 다른 커밋의 REVIEW.md로 돈다.
         base_commit = resolve_commit(base)
-    selected = _select(config, base, head, previous, only)
+    reviewed_head = resolve_commit(head or "HEAD")
+    # head를 주지 않은 리뷰는 작업 트리까지 본다. 그때는 리뷰어에게도 커밋을 주지 않는다.
+    head = reviewed_head if head else None
+    selected = _select(config, base_commit, head, previous, only)
     reviewers = {r["name"]: r for r in config["roles"]["reviewers"] if r["name"] in selected}
     unknown = set(selected) - set(reviewers)
     if unknown or not reviewers:
         raise ReviewError(f"설정에 없는 리뷰어: {sorted(unknown)}")
 
-    reviewed_head = resolve_commit(head or "HEAD")
     mode = "verify" if previous else "first"
     status = {"state": "running", "mode": mode, "reviewers": list(reviewers), "started_at": _now()}
     write_status(status)
@@ -820,8 +825,8 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
     if previous:
         prompt = build_verify_prompt({**previous, "base_commit": base_commit}, head, rubric=rubric)
     else:
-        prompt = build_prompt(base, head=head, intent=tuple(commit_subjects(base, head)),
-                              lessons=tuple(review_lessons(base, head)), rubric=rubric)
+        prompt = build_prompt(base_commit, head=head, intent=tuple(commit_subjects(base_commit, head)),
+                              lessons=tuple(review_lessons(base_commit, head)), rubric=rubric)
     started = _clock()
     results, failed, usage = _run_reviewers(reviewers, prompt, config["timeouts_sec"]["review"], work_dir)
     # 리뷰어들이 함께 도는 동안의 실제 시간(가장 느린 리뷰어의 시간). 리뷰가 느릴 때 먼저 볼 숫자다.
