@@ -187,8 +187,21 @@ def setup() -> None:
     _herdr_json("pane", "run", recap, f"python3 scripts/herdr_layout.py recap --tab {tab}")
 
 
+# herdr가 0으로 끝났지만 답에 기대한 항목이 없을 때 나는 예외(버전이 다르다, 오류를 본문에 적었다, 그 사이에 pane이 닫혔다).
+UNEXPECTED_ANSWER = (KeyError, IndexError, TypeError, StopIteration)
+
+
 def split_pane(cwd: Path, label: str = None) -> str:
-    """자리가 남은 작업 탭에 pane을 만들고(없으면 탭 생성, 포커스는 그대로) pane_id를 돌려준다."""
+    """자리가 남은 작업 탭에 pane을 만들고(없으면 탭 생성, 포커스는 그대로) pane_id를 돌려준다.
+    herdr 명령이 실패했거나 답을 읽을 수 없으면 RuntimeError다. 답을 읽다 난 KeyError를 그대로 올리면 부르는 쪽
+    (run_phases)이 프로그램 오류로 보고, phase 하나를 띄우지 못한 일로 --watch 전체를 끝낸다."""
+    try:
+        return _split_pane(cwd, label)
+    except UNEXPECTED_ANSWER as err:
+        raise RuntimeError(f"herdr의 답을 읽을 수 없다({type(err).__name__}: {err})") from err
+
+
+def _split_pane(cwd: Path, label: str = None) -> str:
     workspace = _workspace_id()
     cwd = Path(cwd).resolve()
     tabs = _herdr_json("tab", "list", "--workspace", workspace)["tabs"]

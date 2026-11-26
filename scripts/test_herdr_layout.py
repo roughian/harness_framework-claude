@@ -227,6 +227,31 @@ class TestSplitPane:
             else:
                 raise AssertionError("RuntimeError expected")
 
+    @staticmethod
+    def _split_error(run):
+        """split_pane이 올린 예외. 올리지 않았으면 None."""
+        with patch("subprocess.run", side_effect=run):
+            try:
+                hl.split_pane(Path("/repo"))
+            except Exception as err:  # 어떤 예외로 올라오는지가 이 테스트가 보려는 것이다
+                return err
+        return None
+
+    def test_answer_of_an_unexpected_shape_is_a_herdr_failure(self, monkeypatch):
+        # herdr가 0으로 끝났지만 답에 기대한 항목이 없다(버전이 다르거나 오류를 본문에 적은 경우). KeyError로 올라가면
+        # 부르는 쪽(run_phases)은 프로그램 오류로 보고 phase 하나의 기동 실패가 아니라 --watch 전체를 끝낸다.
+        self._env(monkeypatch)
+        for stdout in (json.dumps({"result": {}}), json.dumps({"error": "unsupported"}), json.dumps([1])):
+            err = self._split_error(lambda cmd, **kwargs: MagicMock(returncode=0, stdout=stdout, stderr=""))
+            assert type(err) is RuntimeError and "herdr" in str(err), (stdout, err)
+
+    def test_worker_tab_whose_panes_are_not_listed_is_a_herdr_failure(self, monkeypatch):
+        # 탭 목록에는 자리가 남은 작업 탭이 있는데 pane 목록에는 그 탭의 pane이 없다(그 사이에 닫혔다).
+        self._env(monkeypatch)
+        run, _ = _fake_herdr([_tab("w:t1", "1", 2), _tab("w:t2", "작업 1", 1, 2)], _layout(), panes=[])
+        err = self._split_error(run)
+        assert type(err) is RuntimeError and "herdr" in str(err), err
+
 
 class TestSetup:
     def test_renames_and_opens_recap_once(self, monkeypatch):
