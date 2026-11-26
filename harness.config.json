@@ -39,6 +39,9 @@
     "max_worktrees": 3,
     "auto_merge_max_risk": "high"
   },
+  "fixed_ac_paths": [
+    "tests/ac/"
+  ],
   "timeouts_sec": {
     "step": 3600,
     "review": 1800,

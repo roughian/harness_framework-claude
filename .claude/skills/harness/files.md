@@ -47,6 +47,7 @@
 - `steps[].name`: kebab-case slug.
 - `steps[].status`: 초기값은 모두 `"pending"`.
 - `steps[].ac`, `steps[].ac_files`: 고정 AC(C절 9번). 선택 항목이다. `ac_files`는 phase 실행 전에 커밋되어 있어야 한다(phase 첫 실행 때 기록한 `ac_base` 커밋과 비교한다. 없으면 step을 blocked로 둔다).
+- `harness.config.json`의 `fixed_ac_paths`: 오케스트레이터가 쓴 인수 테스트를 모아 두는 폴더·파일(저장소 기준, 기본 `tests/ac/`). `ac_files`에 적지 않은 파일도 이 아래에 있으면 고정 AC로 다룬다. 이유: AC 커맨드는 목록에 없는 파일의 테스트도 돌린다. 프로젝트의 인수 테스트 폴더가 다르면 이 값을 고친다.
 - `steps[].effort`(선택): 이 step의 첫 시도 effort(`low`·`medium`·`high`·`xhigh`·`max`). 적지 않으면 `roles.worker.effort`다. 정해진 패턴을 옮기는 기계적인 step은 낮게, 숨은 경계 사례가 많은 step은 높게 둔다(F절 effort 규칙). 재시도는 사다리에서 이 값보다 높은 칸만 오른다.
 - `steps[].ac_red_before`: 작업 전에 `ac`가 실패했는지. execute.py가 worker를 부르기 전에 `ac`를 한 번 돌려 기록한다. 생성 시 넣지 않는다.
 - `steps[].usage`: `{attempts, cost_usd, turns, duration_sec, model, effort, limit_wait_sec}`. worker 시도마다 execute.py가 더한다(비용은 claude가 목록가로 계산한 추정값, model·effort는 마지막 시도의 것, `limit_wait_sec`는 사용량 한도에서 기다린 시간으로 기다렸을 때만 있다). 생성 시 넣지 않는다.

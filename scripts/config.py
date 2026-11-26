@@ -68,6 +68,22 @@ def _check_escalation(ladder) -> None:
         _check_effort(f"{label}[{number}]", step.get("effort"))
 
 
+def _check_fixed_ac_paths(paths) -> None:
+    """fixed_ac_paths: 저장소 기준 폴더·파일 경로의 목록. git의 경로 인자로 그대로 쓰므로, 저장소 전체나 저장소 밖을
+    가리키는 값과 뜻을 뒤집는 특수 표기(`:(exclude)…`)는 받지 않는다."""
+    label = "fixed_ac_paths"
+    if paths is None:
+        return
+    if not isinstance(paths, list):
+        raise ConfigError(f"{label}: 목록이어야 한다")
+    for path in paths:
+        if not isinstance(path, str) or not path.strip():
+            raise ConfigError(f"{label}: 빈 값은 쓸 수 없다 — {path!r}")
+        parts = Path(path).parts
+        if path.startswith((":", "/")) or ".." in parts or not [part for part in parts if part != "."]:
+            raise ConfigError(f"{label}: 저장소 안의 폴더·파일 경로만 적는다 — {path!r}")
+
+
 def _validate(data: dict):
     roles = data.get("roles", {})
     for name in SINGLE_ROLES:
@@ -93,6 +109,8 @@ def _validate(data: dict):
     if "auto_merge_max_risk" in parallel and parallel["auto_merge_max_risk"] not in AUTO_MERGE_RISK_LEVELS:
         raise ConfigError(f"parallel.auto_merge_max_risk: 알 수 없는 값 '{parallel['auto_merge_max_risk']}' "
                           f"(허용: {AUTO_MERGE_RISK_LEVELS})")
+
+    _check_fixed_ac_paths(data.get("fixed_ac_paths"))
 
     timeouts = data.get("timeouts_sec", {})
     for key in TIMEOUT_KEYS:
@@ -123,6 +141,13 @@ def selection_age_days(config: dict, today: date) -> Optional[int]:
 def auto_merge_max_risk(config: dict) -> str:
     """--watch가 사람 없이 merge하는 위험도의 상한. 이보다 높은 phase는 리뷰를 통과해도 사람의 결정을 기다린다."""
     return (config.get("parallel") or {}).get("auto_merge_max_risk", DEFAULT_AUTO_MERGE_MAX_RISK)
+
+
+def fixed_ac_paths(config: dict) -> list:
+    """오케스트레이터가 쓴 인수 테스트가 모여 있는 경로(저장소 기준). step의 ac_files에 적지 않은 파일도 이 아래에 있으면
+    고정 AC로 다룬다. AC 커맨드는 목록에 없는 파일의 테스트도 돌리므로, 목록만 지키면 그 파일을 느슨하게 고친 변경이
+    사람 없이 합쳐진다. 리뷰 수정 세션이 이 경로를 고치면 되돌리고, 이 경로를 바꾼 phase는 --watch가 합치지 않는다."""
+    return list(config.get("fixed_ac_paths") or [])
 
 
 def _raises(base: dict, rung: dict) -> bool:

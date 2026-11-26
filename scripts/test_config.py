@@ -93,6 +93,33 @@ class TestAutoMergeRisk:
         assert cfg.auto_merge_max_risk({}) == "high"
 
 
+class TestFixedAcPaths:
+    """fixed_ac_paths: step의 ac_files에 적지 않은 인수 테스트도 고정 AC로 다루게 하는 경로 목록(저장소 기준)."""
+
+    def test_listed_folders_and_files_are_returned(self, tmp_path, valid_config):
+        valid_config["fixed_ac_paths"] = ["tests/ac/", "e2e/smoke.spec.ts"]
+        assert cfg.fixed_ac_paths(cfg.load_config(_write(tmp_path, valid_config))) == ["tests/ac/", "e2e/smoke.spec.ts"]
+
+    def test_nothing_is_fixed_when_not_set(self, tmp_path, valid_config):
+        assert cfg.fixed_ac_paths(cfg.load_config(_write(tmp_path, valid_config))) == []
+        assert cfg.fixed_ac_paths({"fixed_ac_paths": None}) == []
+
+    @pytest.mark.parametrize("paths", [
+        "tests/ac/",            # 목록이 아니다
+        ["tests/ac/", ""],      # 빈 값: git에 넘기면 저장소 전체를 뜻한다
+        ["tests/ac/", 3],
+        ["/etc/passwd"],        # 저장소 밖
+        ["../other-repo/tests"],
+        ["tests/../../x"],
+        [":(exclude)tests/ac"],  # git 경로 문법의 특수 표기: 뜻이 뒤집힌다
+        ["."],                   # 저장소 전체: 모든 변경이 고정 AC 변경이 된다
+    ])
+    def test_value_that_is_not_a_list_of_paths_inside_the_repo_raises(self, tmp_path, valid_config, paths):
+        valid_config["fixed_ac_paths"] = paths
+        with pytest.raises(cfg.ConfigError, match="fixed_ac_paths"):
+            cfg.load_config(_write(tmp_path, valid_config))
+
+
 class TestEffort:
     """effort는 역할마다 고른다. 오타는 실행 때가 아니라 설정을 읽을 때 잡는다."""
 
