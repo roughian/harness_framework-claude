@@ -884,6 +884,21 @@ class TestHeaderModelSelection:
         assert "worker: claude-sonnet-5-5 (high)" in out
         assert "권한 auto" in out and "claude-sonnet-5-5 (xhigh)" in out
 
+    def _worker_line(self, executor, capsys, **worker):
+        executor._config["roles"]["worker"].update(worker)
+        with patch.object(ex, "_today", return_value=ex.date(2026, 10, 11)):
+            executor._print_header()
+        return next(line for line in capsys.readouterr().out.splitlines() if "권한" in line)
+
+    def test_retry_ladder_shows_only_the_rungs_a_retry_will_use(self, executor, capsys):
+        # worker의 effort보다 올리지 않는 칸은 재시도에 쓰이지 않는다. 그 칸까지 그리면 같은 단계가 되풀이되어
+        # 오르지 않는 재시도가 오르는 것처럼 보인다(교차 리뷰 지적).
+        self._config(executor, "2026-10-10", worker_model="m")
+        ladder = [{"effort": "xhigh"}, {"effort": "max"}]
+        assert self._worker_line(executor, capsys, effort="high", escalation=ladder).endswith("재시도 m (xhigh) → m (max)")
+        assert self._worker_line(executor, capsys, effort="xhigh", escalation=ladder).endswith("재시도 m (max)")
+        assert "재시도" not in self._worker_line(executor, capsys, effort="max", escalation=ladder)
+
 
 # ---------------------------------------------------------------------------
 # worker 세션을 띄우는 방식: 권한 모드, MCP, 표준 입력, 환경

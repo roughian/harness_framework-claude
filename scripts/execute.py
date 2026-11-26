@@ -595,8 +595,7 @@ class StepExecutor:
         worker = roles["worker"]
         named = [("worker", worker)] + [(r["name"], r) for r in roles["reviewers"]]
         print("  Models: " + ", ".join(f"{n}: {self._role_label(r)}" for n, r in named))
-        ladder = [self._role_label(cfg.worker_role(self._config, level))
-                  for level in range(1, len(worker.get("escalation") or []) + 1)]
+        ladder = [self._role_label(role) for role in cfg.escalation_ladder(self._config)]
         print(f"  Worker: 권한 {cfg.permission_args(worker)[1]}" + (f", 재시도 {' → '.join(ladder)}" if ladder else ""))
         age = cfg.selection_age_days(self._config, _today())
         selected_at = self._config.get("selection", {}).get("selected_at") or "없음"

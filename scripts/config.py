@@ -140,17 +140,28 @@ def _raises(base: dict, rung: dict) -> bool:
     return EFFORT_LEVELS.index(effort) > EFFORT_LEVELS.index(base["effort"])
 
 
-def worker_role(config: dict, level: int = 0, effort: Optional[str] = None) -> dict:
-    """재시도 단계에 맞는 worker 역할. level 0은 첫 시도이고, 1부터 escalation을 한 칸씩 오른다(끝 칸은 되풀이).
-    effort를 주면(step의 effort) 그 값에서 시작하고, 사다리에서는 그보다 올리는 칸만 쓴다. 낮거나 같은 칸으로 가면
-    재시도가 첫 시도보다 약해진다. 결과를 자동으로 확인할 수 있으면(고정 AC) 처음부터 높은 effort로 돌리는 것보다,
-    낮게 돌리고 실패한 것만 올려 다시 돌리는 편이 싸다."""
+def _first_attempt_role(config: dict, effort: Optional[str]) -> dict:
+    """첫 시도의 worker 역할. effort를 주면(step의 effort) 그 값에서 시작한다."""
     worker = config["roles"]["worker"]
-    base = {**worker, "effort": effort} if effort else worker
-    ladder = [rung for rung in worker.get("escalation") or [] if _raises(base, rung)]
+    return {**worker, "effort": effort} if effort else worker
+
+
+def escalation_ladder(config: dict, effort: Optional[str] = None) -> list:
+    """실패한 재시도가 차례로 쓰는 worker 역할들(첫 시도는 들어 있지 않다). 사다리에서 첫 시도보다 올리는 칸만 쓴다.
+    낮거나 같은 칸으로 가면 재시도가 첫 시도보다 약해진다. 실제로 쓰는 칸은 여기서만 정한다. 보여 주는 쪽(execute.py 헤더)이
+    escalation을 따로 세면 쓰지 않는 칸까지 보여 준다."""
+    base = _first_attempt_role(config, effort)
+    return [{**base, **rung} for rung in base.get("escalation") or [] if _raises(base, rung)]
+
+
+def worker_role(config: dict, level: int = 0, effort: Optional[str] = None) -> dict:
+    """재시도 단계에 맞는 worker 역할. level 0은 첫 시도이고, 1부터 escalation_ladder를 한 칸씩 오른다(끝 칸은 되풀이).
+    결과를 자동으로 확인할 수 있으면(고정 AC) 처음부터 높은 effort로 돌리는 것보다, 낮게 돌리고 실패한 것만 올려
+    다시 돌리는 편이 싸다."""
+    ladder = escalation_ladder(config, effort)
     if level <= 0 or not ladder:
-        return base
-    return {**base, **ladder[min(level, len(ladder)) - 1]}
+        return _first_attempt_role(config, effort)
+    return ladder[min(level, len(ladder)) - 1]
 
 
 def claude_args(role: dict) -> list:
