@@ -69,11 +69,12 @@ DEFAULT_BASE = "main"
 FULL_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 BLOCKING_MAX_PRIORITY = 1
-# 확인되지 않은 P1도 이만큼의 리뷰어가 같은 자리를 같은 등급으로 지적하면 차단한다(자리로만 판정한다: _share_agreement).
+# 확인되지 않은 P1도 이만큼의 리뷰어가 같은 자리를 같은 등급으로 지적하면 차단한다(같은 자리: _same_spot).
 MIN_AGREEING_REVIEWERS = 2
 MAX_NITS = 5
 # 이 줄 수 이상을 가리킨 지적(함수·파일 전체, 구조 지적)은 넓은 지적이다. 넓은 지적과 좁은 지적은 겹쳐도 합치지 않는다.
 # 합치면 좁은 지적이 넓은 지적에 묻힌다(파일 1–1629줄 P2가 같은 파일의 P1 3건을 삼킨 적이 있다).
+# 서로의 동의로도 세지 않는다. 넓은 범위는 많은 코드를 덮어서, 그 안의 좁은 지적과 같은 문제라는 근거가 되지 못한다.
 MERGE_MAX_SPAN = 40
 # 검증 리뷰 상한. 넘어도 남은 차단 지적은 사람이 정한다(execute.py·pre-push 공통).
 MAX_VERIFY_ROUNDS = 2
@@ -511,7 +512,11 @@ def _is_wide(finding: dict) -> bool:
 
 
 def _same_spot(a: dict, b: dict) -> bool:
-    """두 리뷰어가 같은 문제를 따로 적었다고 볼 만한가: 같은 파일의 겹치는 범위이고, 둘 다 좁거나 둘 다 넓다."""
+    """두 리뷰어가 같은 문제를 따로 적었다고 볼 만한가: 같은 파일의 겹치는 범위이고, 둘 다 좁거나 둘 다 넓다.
+    동의(agreed_by)는 이렇게 합쳐진 지적에만 모인다. 내용이 같은 문제인지는 글로 가릴 수 없어 자리로 판정하는데,
+    넓은 지적과 좁은 지적은 자리가 겹쳐도 그 근거가 약해 합치지도, 서로의 동의로 세지도 않는다. 그 대가로 같은 문제를
+    한 리뷰어는 함수 범위로, 다른 리뷰어는 핵심 줄로 적은 미확인 P1 둘은 막히지 않는다(한쪽이 확인하면 그 지적이 막는다).
+    반대로 동의로 세면, 리뷰어 한 명씩만 낸 서로 다른 미확인 P1 둘이 같은 함수 안에 있다는 이유만으로 함께 막힌다."""
     return _is_wide(a) == _is_wide(b) and _overlaps(a, b)
 
 
@@ -527,23 +532,6 @@ def _absorb_text(match: dict, finding: dict) -> None:
     match["repro"] = "\n".join(repros)
     for key in ("title", "line_start", "line_end"):
         match[key] = first[key]
-
-
-def _share_agreement(merged: list) -> None:
-    """글을 합치지 않은 넓은 지적과 좁은 지적도, 겹치는 자리를 같은 등급으로 냈으면 서로의 동의로 센다.
-    같은 문제를 한 리뷰어는 함수 범위로, 다른 리뷰어는 핵심 줄로 적으면 따로 남는데, 그때도 '리뷰어 2명 이상이
-    같은 자리를 같은 등급으로 지적하면 막는다'는 규칙에서 빠지지 않게 한다. 등급이 다르면 동의가 아니다.
-
-    동의는 자리로만 판정한다. 두 지적의 내용이 같은 문제인지는 보지 않는다(좁은 지적끼리 합치는 _same_spot도 같다).
-    글만 보고 같은 문제인지 가릴 방법이 없어서다. 그 대가로, 리뷰어 한 명씩만 낸 서로 다른 미확인 P1 둘도 자리가
-    겹치면 함께 막힌다. 반대쪽으로 틀리면(동의로 세지 않으면) 두 리뷰어가 본 문제가 범위를 다르게 적었다는 이유만으로
-    통과한다. 리뷰는 사람 없이 merge하기 전의 관문이라, 가릴 수 없을 때는 막는 쪽을 택했다."""
-    before = [list(f["agreed_by"]) for f in merged]  # 넓은 지적을 거쳐 겹치지 않는 지적끼리 이름이 넘어가지 않게
-    for i, finding in enumerate(merged):
-        for j, other in enumerate(merged):
-            if (i != j and finding["priority"] == other["priority"] and _is_wide(finding) != _is_wide(other)
-                    and _overlaps(finding, other)):
-                finding["agreed_by"] += [name for name in before[j] if name not in finding["agreed_by"]]
 
 
 def _merge_findings(results: dict) -> list:
@@ -570,7 +558,6 @@ def _merge_findings(results: dict) -> list:
             # 한쪽이라도 신규 문제로 봤으면 신규로 둔다(차단 판정에서 빠지지 않게).
             match["pre_existing"] = match["pre_existing"] and finding["pre_existing"]
             match["found_by"].append(name)
-    _share_agreement(merged)
     merged.sort(key=lambda f: (f["priority"], f["file"], f["line_start"]))
     nits = [f for f in merged if f["priority"] == NIT_PRIORITY]
     return [f for f in merged if f["priority"] != NIT_PRIORITY] + nits[:MAX_NITS]

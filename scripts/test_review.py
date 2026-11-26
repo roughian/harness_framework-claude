@@ -468,39 +468,42 @@ class TestMerge:
         assert merged["blocking"] == 1
 
     @pytest.mark.parametrize("wide,narrow", [
-        # 같은 문제를 한 리뷰어는 함수 범위로, 다른 리뷰어는 핵심 줄로 적었다.
-        ({"title": "race in run()", "repro": "run two at once"}, {"title": "lock missing", "repro": "run two at once"}),
         # 서로 다른 문제다. 자리만 겹친다.
         ({"title": "lost write under load", "repro": "write from two workers"},
          {"title": "wrong retry count", "repro": "fail once and count the retries"}),
+        # 같은 문제를 한 리뷰어는 함수 범위로, 다른 리뷰어는 핵심 줄로 적었다. 글만으로는 위와 가릴 수 없어 같게 다룬다.
+        ({"title": "race in run()", "repro": "run two at once"}, {"title": "lock missing", "repro": "run two at once"}),
     ])
-    def test_wide_and_narrow_reports_of_one_grade_still_count_as_agreement(self, wide, narrow):
-        """동의는 자리로만 판정한다. 겹치는 자리를 같은 등급으로 냈으면 두 지적의 내용이 같은 문제인지는 보지 않는다.
-        그래서 같은 문제를 범위만 다르게 적은 두 지적이 '리뷰어 2명 이상이 같은 자리를 같은 등급으로 지적하면 막는다'는
-        규칙에서 빠지지 않고, 그 대가로 서로 다른 미확인 P1 둘도 자리가 겹치면 함께 막힌다. 뒤의 것은 의도한 동작이다.
-        글만 보고는 둘을 가릴 수 없고, 사람 없이 merge하기 전의 관문은 가릴 수 없을 때 막는 쪽으로 틀려야 한다."""
+    def test_wide_and_narrow_reports_do_not_count_as_each_others_agreement(self, wide, narrow):
+        """넓은 지적(함수·파일 전체)과 그 안의 좁은 지적은 겹쳐도 서로의 동의로 세지 않는다. 넓은 범위는 많은 코드를 덮어서
+        그 안의 좁은 지적과 같은 문제라는 근거가 되지 못한다. 동의로 세면 '확인하지 못한 P1은 리뷰어 한 명으로는 막지 않는다'는
+        규칙이 자리가 겹친다는 것만으로 풀린다. 대가: 같은 문제를 범위만 다르게 적은 미확인 P1 둘은 막히지 않는다
+        (한쪽이라도 확인하면 그 지적이 막는다)."""
         merged = rv.merge({
-            "claude": _result([_finding(file="m.py", start=100, end=160, confirmed=False, **wide)]),
-            "codex": _result([_finding(file="m.py", start=130, end=133, confirmed=False, **narrow)]),
+            "claude": _result([_finding(file="m.py", start=1, end=110, confirmed=False, **wide)]),
+            "codex": _result([_finding(file="m.py", start=35, end=35, confirmed=False, **narrow)]),
         }, failed={})
         assert len(merged["findings"]) == 2
-        assert [sorted(f["agreed_by"]) for f in merged["findings"]] == [["claude", "codex"]] * 2
-        assert merged["blocking"] == 2
+        assert sorted(f["agreed_by"] for f in merged["findings"]) == [["claude"], ["codex"]]
+        assert merged["blocking"] == 0
 
-    def test_agreement_is_not_shared_across_grades_or_passed_along(self):
+    def test_confirmed_one_of_a_wide_and_narrow_pair_blocks_by_itself(self):
         merged = rv.merge({
-            "claude": _result([_finding(file="m.py", start=1, end=400, priority=2, title="file too large"),
-                               _finding(file="n.py", start=1, end=400, confirmed=False, title="wide p1")]),
-            "codex": _result([_finding(file="m.py", start=130, end=133, confirmed=False, title="narrow p1"),
-                              _finding(file="n.py", start=10, end=12, confirmed=False, title="first")]),
+            "claude": _result([_finding(file="m.py", start=100, end=160, confirmed=False, title="race in run()")]),
+            "codex": _result([_finding(file="m.py", start=130, end=133, confirmed=True, title="lock missing")]),
+        }, failed={})
+        assert [f["title"] for f in rv.blocking_findings(merged)] == ["lock missing"]
+
+    def test_wide_finding_gathers_no_agreement_from_the_narrow_ones_inside_it(self):
+        # 리뷰어 셋이 같은 파일에 미확인 P1을 하나씩 냈다. 넓은 지적 하나가 그 안의 좁은 지적들과 엮여 모두를 막지 않는다.
+        merged = rv.merge({
+            "claude": _result([_finding(file="n.py", start=1, end=400, confirmed=False, title="wide p1")]),
+            "codex": _result([_finding(file="n.py", start=10, end=12, confirmed=False, title="first")]),
             "third": _result([_finding(file="n.py", start=300, end=302, confirmed=False, title="second")]),
         }, failed={})
-        agreed = {f["title"]: sorted(f["agreed_by"]) for f in merged["findings"]}
-        # 등급이 다른 넓은 지적은 동의가 아니다(넓은 P2가 좁은 P1을 막는 지적으로 올리지 않는다).
-        assert agreed["narrow p1"] == ["codex"] and agreed["file too large"] == ["claude"]
-        # 넓은 지적을 거쳐 서로 겹치지 않는 좁은 지적끼리 이름이 넘어가지 않는다.
-        assert agreed["wide p1"] == ["claude", "codex", "third"]
-        assert agreed["first"] == ["claude", "codex"] and agreed["second"] == ["claude", "third"]
+        assert {f["title"]: f["agreed_by"] for f in merged["findings"]} == {
+            "wide p1": ["claude"], "first": ["codex"], "second": ["third"]}
+        assert merged["blocking"] == 0
 
     def test_merged_findings_keep_the_severe_repro_first(self):
         claude = _finding(start=10, end=12, priority=2, title="fd leak", repro="run leak")
