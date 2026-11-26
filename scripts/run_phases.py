@@ -418,6 +418,13 @@ def describe_idle(name: str, path: Path, state: str) -> str:
             f"그 폴더에서 python3 scripts/execute.py {name}을 다시 실행한다")
 
 
+def describe_unsettled_merge(name: str, path: Path, target: str) -> str:
+    """merge했는데도 이 폴더의 index에 끝난 것으로 적히지 않은 phase. "merge한 뒤 다시 실행한다"고 알리면
+    이미 합친 것을 다시 합치라는 말이 되어 사람이 같은 자리를 돈다."""
+    return (f"{target}에 merge했는데 이 폴더의 phases/index.json에는 끝난 것으로 적히지 않았다. "
+            f"합친 커밋에 완료 표시가 들어 있지 않다. {path}에서 커밋되지 않은 변경(git status)을 확인하고 사람이 정한다")
+
+
 IDLE_LABELS = {STALLED: "멈춤", "completed": "merge 대기"}
 
 
@@ -461,12 +468,16 @@ def watch(root: Path, limit: int, poll_sec: float = WATCH_POLL_SEC,
     index = read_index(root)
     print_plan(index, limit, stuck_phases(launched_states(root, index)))
     problems, merged, started_at = {}, [], {}
+    # 이번 실행에서 merge를 시도한 phase. 합쳤는데도 이 폴더의 index에 끝난 것으로 적히지 않는 phase는 계속
+    # "끝나서 merge를 기다리는" 것으로 보인다. 같은 phase를 다시 시도하지 않아야 아래의 되풀이가 끝난다.
+    tried = set()
     while True:
         index = read_index(root)
         states = launched_states(root, index)
-        for name, (path, state) in states.items():
-            if state != "completed" or name in problems:
-                continue
+        finished = [(name, path) for name, (path, state) in states.items()
+                    if state == "completed" and name not in problems and name not in tried]
+        for name, path in finished:
+            tried.add(name)
             error = merge_phase(root, name, path, target, max_risk)
             if error:
                 problems[name] = error
@@ -475,8 +486,11 @@ def watch(root: Path, limit: int, poll_sec: float = WATCH_POLL_SEC,
                 # 방금 만든 merge 커밋의 둘째 부모가 합쳐진 그 커밋이다.
                 merged.append((name, *risk_of(tip_review(_git_out(root, "rev-parse", "HEAD^2")))))
                 print(f"merge: {name} → {target}")
-        index = read_index(root)   # merge가 이 폴더의 index를 바꿨다
-        states = launched_states(root, index)
+        if finished:
+            # merge가 이 폴더의 index를 바꿨고, 그러는 동안 끝난 phase가 더 있을 수 있다. 상태를 다시 읽는다.
+            # 무엇을 띄우고 언제 끝낼지는 "merge를 기다리는 phase가 없다"를 확인한 바로 그 상태를 보고 정한다.
+            # 합친 뒤에 따로 읽은 상태로 정하면, 두 읽기 사이에 끝난 phase를 합치지 않은 채 "할 일 없음"으로 끝난다.
+            continue
         now = _clock()
         # 방금 띄운 phase는 실행 표시를 남기기 전일 수 있다. 여유 시간 안에는 돌고 있다고 본다.
         is_starting = lambda name: now - started_at.get(name, float("-inf")) < LAUNCH_GRACE_SEC
@@ -501,7 +515,15 @@ def watch(root: Path, limit: int, poll_sec: float = WATCH_POLL_SEC,
         # 띄우지 못한 phase가 비운 자리에 다른 phase가 들어갈 수 있다. 기다리지 않고 다시 고른다
         # (띄우지 못한 phase는 problems에 들어가 다시 고르지 않으므로 이 되풀이는 끝난다).
 
-    attention = {name: problems.get(name) or describe_idle(name, path, state) for name, (path, state) in states.items()}
+    merged_names = {name for name, _, _ in merged}
+    attention = {}
+    for name, (path, state) in states.items():
+        if name in problems:
+            attention[name] = problems[name]
+        elif name in merged_names:
+            attention[name] = describe_unsettled_merge(name, path, target)
+        else:
+            attention[name] = describe_idle(name, path, state)
     attention.update({name: reason for name, reason in problems.items() if name not in attention})
     attention.update({name: describe_stuck_here(name, status) for name, status in stuck_here(index).items()
                       if name not in attention})

@@ -844,6 +844,57 @@ class TestWatch:
         assert rp.watch(pipeline, 3, 7, sleep=nap) == 0
         assert self.naps[:3] == [7, 7, 7] and _statuses(pipeline)["c"] == "completed"
 
+    def test_phase_that_finishes_between_two_looks_is_still_merged(self, pipeline, monkeypatch):
+        # 상태를 읽은 직후에도 phase는 끝날 수 있다. merge할 것을 고른 상태와 끝낼지를 정한 상태가 서로 다르면,
+        # 그 사이에 끝난 phase를 합치지 않은 채 "돌고 있는 것도 띄울 것도 없다"로 끝나고 그것을 기다리던 phase도 뜨지 않는다.
+        looks = {}
+
+        def launch(phase, root):
+            self.started.append(phase["dir"])
+            _start_work(root, phase["dir"])
+
+        def is_running(worktree, name):
+            looks[name] = looks.get(name, 0) + 1
+            if looks[name] == 2:      # 두 번째로 들여다보는 바로 그때 끝난다
+                _settle(pipeline, name)
+            return looks[name] < 2
+        monkeypatch.setattr(rp, "launch", launch)
+        monkeypatch.setattr(rp.phase_marker, "is_running", is_running)
+        assert self._watch(pipeline) == 0
+        assert self.started == ["a", "b", "c"]
+        assert _statuses(pipeline) == {"a": "completed", "b": "completed", "c": "completed"}
+
+    def test_merge_of_a_phase_is_tried_once_even_when_it_stays_pending_here(self, pipeline, capsys, monkeypatch):
+        # merge는 됐는데 이 폴더의 index에 끝난 것으로 적히지 않는 브랜치가 있다(완료 표시가 커밋에 들어가지 않았다).
+        # 그 phase는 계속 "끝나서 merge를 기다리는" 것으로 보인다. 볼 때마다 다시 합치면 끝나지 않는다.
+        merges = []
+
+        def merge_that_leaves_it_pending(root, name, worktree, target, max_risk):
+            merges.append(name)
+            assert len(merges) < 10, "같은 phase를 되풀이해 merge한다"
+
+        def launch(phase, root):
+            if phase["dir"] != "b":
+                return self._launch(phase, root)
+            self.started.append("b")
+            _start_work(root, "b")
+            self.alive.add("b")          # b는 a가 끝난 뒤에도 얼마 동안 돈다
+
+        def nap(seconds):
+            self.naps.append(seconds)
+            assert len(self.naps) < 10, "끝나지 않는다"
+            if len(self.naps) == 3:
+                _settle(pipeline, "b")
+                self.alive.clear()
+        monkeypatch.setattr(rp, "merge_phase", merge_that_leaves_it_pending)
+        monkeypatch.setattr(rp, "launch", launch)
+        assert rp.watch(pipeline, 3, 0, sleep=nap) == 1
+        assert sorted(merges) == ["a", "b"]
+        # 사람에게는 "merge한 뒤 다시 실행한다"가 아니라 실제로 일어난 일을 알린다. 이미 합친 것을 다시 합치라고 하면 같은 자리를 돈다.
+        out = capsys.readouterr().out
+        assert "merge됨(2): a, b" in out and "내 결정 필요(2)" in out
+        assert out.count("merge했는데") == 2 and "merge한 뒤 다시 실행" not in out
+
     def test_stuck_phase_is_left_for_a_person_and_the_rest_goes_on(self, pipeline, capsys):
         self.outcome["a"] = {"status": "blocked", "review": {**PASSED, "blocking": 2}}
         assert self._watch(pipeline) == 1
