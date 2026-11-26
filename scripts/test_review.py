@@ -1501,6 +1501,32 @@ class TestStatusAndCache:
         # 커밋 안 된 변경이 섞인 결과를 HEAD 커밋의 리뷰로 저장하면 PR 단계가 그 커밋의 결과로 믿는다
         assert rv.load_result(HEAD_SHA) is None
 
+    def test_work_tree_review_that_began_with_uncommitted_changes_is_not_kept(self, tmp_path, monkeypatch):
+        # 리뷰가 도는 동안 그 변경을 커밋해서 끝에는 작업 트리가 깨끗하다. 리뷰어가 본 것은 시작 때의 HEAD가 아니라 거기에
+        # 커밋 안 된 변경이 얹힌 상태였다. 끝에만 확인하면 그 결과가 시작 때 HEAD의 리뷰로 남는다.
+        work, state = tmp_path / "w", {"is_committed": False}
+        work.mkdir()
+
+        def runner(commands, timeout_sec):
+            state["is_committed"] = True
+            (work / "review-codex.raw.json").write_text(json.dumps(_result()))
+            return {}
+
+        monkeypatch.setattr(rv, "is_worktree_clean", lambda: state["is_committed"])
+        with patch.object(rv, "run_local", side_effect=runner):
+            merged = rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work, only=["codex"])
+        assert merged["blocking"] == 0
+        assert rv.load_result(HEAD_SHA) is None and not rv.PASSED_FILE.exists()
+
+    def test_work_tree_review_is_not_kept_when_the_commit_under_it_changed_meanwhile(self, tmp_path, monkeypatch):
+        # 리뷰가 도는 동안 커밋이 더 붙었다(끝에는 깨끗하다). 리뷰어는 새 커밋까지 든 작업 트리를 봤을 수 있어,
+        # 시작 때의 HEAD도 새 HEAD도 이 리뷰가 본 바로 그 커밋이라고 할 수 없다.
+        later, heads = "e" * 40, iter([HEAD_SHA])
+        monkeypatch.setattr(rv, "resolve_commit", lambda ref: next(heads, later) if ref == "HEAD" else "1" * 40)
+        assert self._review(tmp_path, [])["head"] == HEAD_SHA
+        assert rv.load_result(HEAD_SHA) is None and rv.load_result(later) is None
+        assert not rv.PASSED_FILE.exists()
+
     def test_own_work_dir_is_removed(self, tmp_path):
         def runner(commands, timeout_sec):
             for name, command in commands.items():
