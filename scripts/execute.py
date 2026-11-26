@@ -940,8 +940,11 @@ class StepExecutor:
         self._record_progress("completed")
         if review_result and not review_result["blocking"]:
             # 완료 표시·PROGRESS 커밋까지 리뷰 통과로 기록해 pre-push가 같은 범위를 다시 리뷰하지 않게 한다.
+            # 범위는 리뷰가 기준으로 삼은 그 커밋에서 구한다. 브랜치 이름으로 다시 구하면, 리뷰 뒤에 그 브랜치가
+            # 움직였을 때 리뷰가 보지 않은 범위가 통과로 남을 수 있다(그 커밋을 남기지 않은 옛 결과만 이름으로 구한다).
             head = self._run_git("rev-parse", "HEAD").stdout.strip()
-            review.record_passed(self._run_git("merge-base", self._base_branch, head).stdout.strip(), head)
+            base = review_result.get("base_commit") or self._base_branch
+            review.record_passed(self._run_git("merge-base", base, head).stdout.strip(), head)
             review.archive_result(review_result, head)
 
         risk = (review_result or {}).get("risk", {}).get("level")

@@ -104,6 +104,23 @@ def test_repush_after_block_runs_verify_review():
     assert json.loads(previous.read_text())["blocking"] == 2
 
 
+def test_repush_after_a_review_run_by_hand_on_a_branch_name_runs_verify_review():
+    # 손으로 돌린 첫 리뷰(review.py --base main)는 base에 브랜치 이름이 남는다. 그때 가리킨 커밋(base_commit)이 push 범위의
+    # 시작과 같으면 같은 범위다. 이름과 SHA를 글자로만 견주면 막힌 지적을 두고 전체를 처음부터 다시 리뷰한다.
+    gate.review.DEFAULT_OUT.write_text(json.dumps(
+        {"base": "main", "base_commit": REMOTE, "head": "9" * 40, "blocking": 2}))
+    _, (review,) = _push(f"refs/heads/x {LOCAL} refs/heads/x {REMOTE}\n")
+    assert "--previous" in review
+
+
+def test_review_by_hand_on_a_base_that_has_moved_is_not_the_same_range():
+    # 이름은 같아도 그때 가리킨 커밋이 push 범위의 시작과 다르면 다른 범위다.
+    gate.review.DEFAULT_OUT.write_text(json.dumps(
+        {"base": "main", "base_commit": "d" * 40, "head": "9" * 40, "blocking": 2}))
+    _, (review,) = _push(f"refs/heads/x {LOCAL} refs/heads/x {REMOTE}\n")
+    assert "--previous" not in review
+
+
 def _blocked_previous(round_no):
     finding = {"priority": 1, "confirmed": True, "pre_existing": False, "file": "a.py", "line_start": 3,
                "title": "race in cache"}

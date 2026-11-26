@@ -66,7 +66,8 @@ def _previous_review(base: str, head: str):
         previous = json.loads(review.DEFAULT_OUT.read_text(encoding="utf-8"))
     except ValueError:
         return None
-    is_same_range = previous.get("base") == base and previous.get("head")
+    # 손으로 돌린 첫 리뷰는 base에 브랜치 이름이 남는다. 그때 가리킨 커밋(base_commit)으로도 같은 범위인지 본다.
+    is_same_range = base in (previous.get("base_commit"), previous.get("base")) and previous.get("head")
     if previous.get("blocking") and is_same_range and review.is_ancestor(previous["head"], head):
         return review.DEFAULT_OUT
     return None
