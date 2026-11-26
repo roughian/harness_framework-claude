@@ -69,9 +69,9 @@ REAL_PASSED_FILE, REAL_RESULTS_DIR = rv.PASSED_FILE, rv.RESULTS_DIR  # autouse�
 
 
 def _finding(file="src/a.ts", start=10, end=12, priority=1, pre_existing=False, title="bug",
-             confirmed=True, repro="npm test -- a"):
+             confirmed=True, repro="npm test -- a", body="desc"):
     return {
-        "title": title, "body": "desc", "priority": priority, "confidence": 0.8,
+        "title": title, "body": body, "priority": priority, "confidence": 0.8,
         "file": file, "line_start": start, "line_end": end, "pre_existing": pre_existing,
         "repro": repro, "confirmed": confirmed,
     }
@@ -486,6 +486,29 @@ class TestMerge:
         assert len(merged["findings"]) == 2
         assert sorted(f["agreed_by"] for f in merged["findings"]) == [["claude"], ["codex"]]
         assert merged["blocking"] == 0
+
+    def test_wide_and_narrow_reports_that_say_the_same_thing_are_one_finding(self):
+        # 범위는 다르게 적었지만 제목과 본문이 같다. 같은 문제라는 근거가 글에 있으므로 한 지적으로 합치고 두 리뷰어의
+        # 동의로 센다. 자리만 겹치고 글이 다른 쌍은 여전히 따로다(위 테스트).
+        same = {"title": "Lost write under load", "body": "two workers write the same row", "repro": "run two at once"}
+        spaced = {**same, "title": "lost  write under load", "body": "two workers  write the same row"}
+        merged = rv.merge({
+            "claude": _result([_finding(file="m.py", start=1, end=110, confirmed=False, **same)]),
+            "codex": _result([_finding(file="m.py", start=35, end=35, confirmed=False, **spaced)]),
+        }, failed={})
+        assert len(merged["findings"]) == 1
+        assert sorted(merged["findings"][0]["agreed_by"]) == ["claude", "codex"]
+        assert merged["blocking"] == 1
+
+    def test_wide_and_narrow_reports_with_one_title_but_another_cause_stay_apart(self):
+        # 제목만 같은 것은 근거가 못 된다("null check missing" 같은 제목은 다른 문제에도 붙는다). 본문까지 같아야 한다.
+        merged = rv.merge({
+            "claude": _result([_finding(file="m.py", start=1, end=110, confirmed=False, title="null check missing",
+                                        body="the loader returns None for an empty file")]),
+            "codex": _result([_finding(file="m.py", start=35, end=35, confirmed=False, title="null check missing",
+                                       body="the cache entry can be evicted between the two reads")]),
+        }, failed={})
+        assert len(merged["findings"]) == 2 and merged["blocking"] == 0
 
     def test_confirmed_one_of_a_wide_and_narrow_pair_blocks_by_itself(self):
         merged = rv.merge({

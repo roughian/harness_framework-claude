@@ -75,7 +75,7 @@ MIN_AGREEING_REVIEWERS = 2
 MAX_NITS = 5
 # 이 줄 수 이상을 가리킨 지적(함수·파일 전체, 구조 지적)은 넓은 지적이다. 넓은 지적과 좁은 지적은 겹쳐도 합치지 않는다.
 # 합치면 좁은 지적이 넓은 지적에 묻힌다(파일 1–1629줄 P2가 같은 파일의 P1 3건을 삼킨 적이 있다).
-# 서로의 동의로도 세지 않는다. 넓은 범위는 많은 코드를 덮어서, 그 안의 좁은 지적과 같은 문제라는 근거가 되지 못한다.
+# 서로의 동의로도 세지 않는다. 넓은 범위는 많은 코드를 덮어서, 그 안의 좁은 지적과 같은 문제라는 근거가 되지 못한다(글이 같을 때만 합친다: _same_spot).
 MERGE_MAX_SPAN = 40
 # 검증 리뷰 상한. 넘어도 남은 차단 지적은 사람이 정한다(execute.py·pre-push 공통).
 MAX_VERIFY_ROUNDS = 2
@@ -512,13 +512,26 @@ def _is_wide(finding: dict) -> bool:
     return finding["line_end"] - finding["line_start"] >= MERGE_MAX_SPAN
 
 
+def _plain(text) -> str:
+    """글을 견줄 때 쓰는 모양: 공백 차이와 대소문자를 지운다."""
+    return " ".join(str(text or "").split()).casefold()
+
+
+def _same_words(a: dict, b: dict) -> bool:
+    """두 지적의 글이 같은가: 제목과 본문이 모두 같다(공백·대소문자 차이는 무시). 제목만 같은 것은 치지 않는다
+    ('null check missing' 같은 제목은 다른 문제에도 붙는다)."""
+    return all(_plain(a.get(key)) and _plain(a.get(key)) == _plain(b.get(key)) for key in ("title", "body"))
+
+
 def _same_spot(a: dict, b: dict) -> bool:
     """두 리뷰어가 같은 문제를 따로 적었다고 볼 만한가: 같은 파일의 겹치는 범위이고, 둘 다 좁거나 둘 다 넓다.
-    동의(agreed_by)는 이렇게 합쳐진 지적에만 모인다. 내용이 같은 문제인지는 글로 가릴 수 없어 자리로 판정하는데,
-    넓은 지적과 좁은 지적은 자리가 겹쳐도 그 근거가 약해 합치지도, 서로의 동의로 세지도 않는다. 그 대가로 같은 문제를
-    한 리뷰어는 함수 범위로, 다른 리뷰어는 핵심 줄로 적은 미확인 P1 둘은 막히지 않는다(한쪽이 확인하면 그 지적이 막는다).
-    반대로 동의로 세면, 리뷰어 한 명씩만 낸 서로 다른 미확인 P1 둘이 같은 함수 안에 있다는 이유만으로 함께 막힌다."""
-    return _is_wide(a) == _is_wide(b) and _overlaps(a, b)
+    넓은 지적과 좁은 지적은 겹쳐도 글이 같을 때만 같은 문제로 본다.
+    동의(agreed_by)는 이렇게 합쳐진 지적에만 모인다. 크기가 비슷한 범위가 겹치면 자리를 근거로 삼는다. 넓은 지적은
+    많은 코드를 덮어서 자리만으로는 그 안의 좁은 지적과 같은 문제라는 근거가 못 된다. 그때는 글이 같아야 한다.
+    그 대가로 같은 문제를 한 리뷰어는 함수 범위로, 다른 리뷰어는 핵심 줄로, 서로 다른 글로 적은 미확인 P1 둘은 막히지
+    않는다(한쪽이 확인하면 그 지적이 막는다). 반대로 자리만 보고 동의로 세면, 리뷰어 한 명씩만 낸 서로 다른 미확인 P1 둘이
+    같은 함수 안에 있다는 이유만으로 함께 막힌다."""
+    return _overlaps(a, b) and (_is_wide(a) == _is_wide(b) or _same_words(a, b))
 
 
 def _absorb_text(match: dict, finding: dict) -> None:
