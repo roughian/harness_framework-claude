@@ -860,11 +860,14 @@ class StepExecutor:
         sys.exit(2)
 
     def _unresolved_review(self, out: Path) -> Optional[dict]:
-        """blocked 뒤 재실행이면 지난 리뷰 결과. 전체를 다시 보지 않고 그 지적만 검증한다."""
+        """blocked 뒤 재실행이면 지난 리뷰 결과. 전체를 다시 보지 않고 그 지적만 검증한다.
+        기준 커밋을 남기지 않은 옛 결과는 이어받지 않고 처음부터 다시 리뷰한다(review.has_base_commit). 그 결과를 넘기면
+        review가 검증 리뷰를 거절하고, 여기서는 그것이 리뷰어 실패로 보여 phase가 엉뚱한 이유로 막힌다."""
         if not out.exists():
             return None
         previous = self._read_json(out)
-        return previous if previous.get("blocking") and previous.get("head") else None
+        is_unresolved = previous.get("blocking") and previous.get("head")
+        return previous if is_unresolved and review.has_base_commit(previous) else None
 
     @staticmethod
     def _review_cost(result: Optional[dict]) -> float:

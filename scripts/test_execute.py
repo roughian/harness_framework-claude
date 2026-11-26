@@ -600,7 +600,7 @@ def _merged(blocking=0, level="low", score=10):
          "line_start": 3, "line_end": 4, "pre_existing": False, "found_by": ["claude"]}
     ] * blocking
     return {
-        "base": "main", "reviewers": ["claude", "codex"], "failed": {},
+        "base": "main", "base_commit": "b" * 40, "reviewers": ["claude", "codex"], "failed": {},
         "verdict": "patch is incorrect" if blocking else "patch is correct",
         "risk": {"score": score, "level": level, "axes": {}},
         "blocking": blocking, "findings": findings, "summaries": {}, "head": "h" * 40,
@@ -735,6 +735,15 @@ class TestReviewPhase:
             executor._review_phase()
         assert json.loads(executor._index_file.read_text())["review"]["cost_usd"] == 3.25
 
+    def test_blocked_review_that_kept_no_base_commit_is_reviewed_from_the_start(self, executor, git_log):
+        # 기준 커밋을 남기지 않은 옛 결과(base가 브랜치 이름뿐)는 검증 리뷰로 이어받을 수 없다: 그 이름이 첫 리뷰 때 가리킨
+        # 커밋을 알 수 없다. 그 결과를 넘기면 review가 거절해 "모든 리뷰어 실패"로 잘못 막힌다. 처음부터 다시 리뷰한다.
+        old_result = {key: value for key, value in _merged(blocking=1).items() if key != "base_commit"}
+        (executor._phase_dir / "review.json").write_text(json.dumps(old_result))
+        with patch.object(ex.review, "run_review", return_value=_merged()) as run_review:
+            executor._review_phase()
+        assert run_review.call_args.kwargs["previous"] is None
+
     def test_review_started_over_does_not_carry_an_old_cost(self, executor, git_log):
         # 지난 리뷰가 통과로 끝났으면 이번 리뷰는 처음부터 다시 하는 것이다. 지난 비용을 얹지 않는다.
         self._stored_review(executor, blocking=0, cost=3.0)
@@ -849,10 +858,10 @@ class TestVerifyReview:
     def test_finalize_records_the_pass_from_the_commit_the_review_was_based_on(self, executor, git_log):
         # 통과로 남기는 범위는 리뷰가 기준으로 삼은 그 커밋에서 구한다. 브랜치 이름으로 다시 구하면, 리뷰 뒤에 그 브랜치가
         # 움직였을 때 리뷰가 보지 않은 범위가 통과로 남을 수 있다. 그 커밋을 남기지 않은 옛 결과는 이름으로 구한다.
-        executor._finalize({**_merged(), "base_commit": "b" * 40})
+        executor._finalize(_merged())
         assert ("merge-base", "b" * 40, "abc1234") in git_log and ("merge-base", "main", "abc1234") not in git_log
         git_log.clear()
-        executor._finalize(_merged())
+        executor._finalize({key: value for key, value in _merged().items() if key != "base_commit"})
         assert ("merge-base", "main", "abc1234") in git_log
 
 
