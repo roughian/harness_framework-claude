@@ -26,6 +26,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -102,6 +103,10 @@ class ReviewError(Exception):
     def __init__(self, message: str, usage: Optional[dict] = None):
         super().__init__(message)
         self.usage = usage or {}
+
+
+class RunStopped(Exception):
+    """기다리던 쪽이 끊겨 이 명령은 돌리지 않았다(run_shell에 준 StartedProcesses가 중단됨)."""
 
 
 def risk_level(score: int) -> str:
@@ -370,25 +375,79 @@ def exit_on_termination() -> None:
         signal.signal(signum, lambda received, frame: sys.exit(128 + received))
 
 
+class StartedProcesses:
+    """다른 스레드에서 띄워 출력을 기다리는 프로세스들. 그 결과를 기다리던 쪽이 끊기면 stop으로 한꺼번에 끝낸다.
+
+    등록(add)과 중단(stop)을 한 잠금 아래에 둔다. 띄우는 데는 시간이 걸려서, 따로 두면 중단이 끝난 뒤에 등록되는
+    프로세스가 생기고 그것은 아무도 끝내지 않는다. 등록이 먼저면 stop이 끝내고, 중단이 먼저면 add가 거절해 띄운 쪽이 끝낸다.
+    프로세스는 여기서 꺼낸 쪽만 끝낸다(stop이 가져갔거나 discard가 True). 양쪽이 같은 그룹을 두 번 끝내지 않게
+    하기 위해서다(_kill_group: 다 끝난 그룹의 id는 다른 프로세스에 다시 쓰일 수 있다)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._procs = []
+        self._is_stopped = False
+
+    @property
+    def is_stopped(self) -> bool:
+        with self._lock:
+            return self._is_stopped
+
+    def add(self, proc: subprocess.Popen) -> bool:
+        """등록했으면 True. 이미 중단됐으면 등록하지 않고 False(띄운 쪽이 그 프로세스를 끝내야 한다)."""
+        with self._lock:
+            if self._is_stopped:
+                return False
+            self._procs.append(proc)
+            return True
+
+    def discard(self, proc: subprocess.Popen) -> bool:
+        """등록을 지운다. 지웠으면 True(이제 부른 쪽의 프로세스다), stop이 먼저 가져갔으면 False."""
+        with self._lock:
+            if proc not in self._procs:
+                return False
+            self._procs.remove(proc)
+            return True
+
+    def stop(self) -> None:
+        """등록된 프로세스를 모두 끝내고, 이 뒤의 등록을 거절한다."""
+        with self._lock:
+            self._is_stopped = True
+            procs, self._procs = self._procs, []
+        for proc in procs:
+            _kill_group(proc)
+
+
 def run_shell(command: str, cwd, timeout_sec: int, *, env: Optional[dict] = None,
-              started: Optional[list] = None) -> subprocess.CompletedProcess:
+              started: Optional[StartedProcesses] = None) -> subprocess.CompletedProcess:
     """셸 명령을 새 프로세스 그룹에서 돌린다. 시간이 넘거나 기다리다 끊기면(Ctrl-C) 그룹째 끝내고 예외를 그대로 올린다.
     subprocess.run의 timeout은 sh만 죽여서, 그 아래에서 돌던 claude·codex·테스트가 남아 계속 돌았다.
-    started를 주면 출력을 기다리는 동안 띄운 프로세스를 거기 둔다(다른 스레드에서 기다리는 호출자가 끊길 때 직접 끝낼 수 있게)."""
-    proc = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, start_new_session=True)
-    if started is not None:
-        started.append(proc)
+    started를 주면 출력을 기다리는 동안 띄운 프로세스를 거기 둔다(다른 스레드에서 기다리는 호출자가 끊길 때 직접 끝낼 수 있게).
+    그 started가 이미 중단됐으면 띄우지 않고 RunStopped를 올린다."""
+    proc, is_registered = None, False
     try:
+        if started is not None and started.is_stopped:
+            raise RunStopped(command)
+        # 띄우는 것부터 정리 범위 안에 둔다. 띄운 직후에 끊겨도(종료 신호의 SystemExit) 아래에서 끝낸다.
+        proc = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+        if started is not None:
+            is_registered = started.add(proc)
+            if not is_registered:
+                # 띄우는 사이에 중단됐다. 중단한 쪽은 이 프로세스를 모른다.
+                raise RunStopped(command)
         stdout, stderr = proc.communicate(timeout=timeout_sec)
     except BaseException:
-        _kill_group(proc)
-        for stream in (proc.stdout, proc.stderr):
-            stream.close()
+        if proc is not None:
+            if is_registered and not started.discard(proc):
+                proc.wait()  # 중단한 쪽이 가져가 끝내는 중이다. 여기서 또 끝내지 않고 끝나기만 기다린다.
+            else:
+                _kill_group(proc)
+            for stream in (proc.stdout, proc.stderr):
+                stream.close()
         raise
-    finally:
-        if started is not None:
-            started.remove(proc)
+    if is_registered:
+        started.discard(proc)
     return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
@@ -396,11 +455,12 @@ def run_local(commands: dict, timeout_sec: int) -> dict:
     """리뷰어 명령을 병렬 subprocess로 실행한다. 반환: {name: 에러}"""
     # 역할의 effort가 그대로 적용되도록 CLAUDE_CODE_EFFORT_LEVEL은 넘기지 않는다(cfg.child_env).
     env = cfg.child_env(REVIEWER_ENV)
-    errors, started = {}, []
+    errors, started = {}, StartedProcesses()
     with ThreadPoolExecutor(max_workers=len(commands)) as pool:
-        futures = {name: pool.submit(run_shell, command, ROOT, timeout_sec, env=env, started=started)
-                   for name, command in commands.items()}
+        # 띄우는 것부터 try 안에 둔다. 리뷰어를 하나씩 띄우는 사이에 끊겨도 이미 띄운 리뷰어를 끝낸다.
         try:
+            futures = {name: pool.submit(run_shell, command, ROOT, timeout_sec, env=env, started=started)
+                       for name, command in commands.items()}
             for name, future in futures.items():
                 try:
                     r = future.result()
@@ -410,8 +470,8 @@ def run_local(commands: dict, timeout_sec: int) -> dict:
                     errors[name] = f"timeout {timeout_sec}s"
         except BaseException:
             # 리뷰어는 새 프로세스 그룹에서 돌아 터미널의 Ctrl-C를 받지 못한다. 기다리다 끊기면 여기서 끝낸다.
-            for proc in list(started):
-                _kill_group(proc)
+            # 아직 띄우는 중인 리뷰어는 등록할 때 중단을 보고 스스로 끝낸다(StartedProcesses).
+            started.stop()
             raise
     return errors
 

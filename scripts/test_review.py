@@ -15,16 +15,32 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 import review as rv
 
-SLEEPER = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)"
+SLEEPER = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(float(sys.argv[2]))"
 PROCESS_WAIT_SEC = 5.0
 
 
-def _sleeper_command(pid_file, in_background: bool = False) -> str:
+def _sleeper_command(pid_file, in_background: bool = False, seconds: int = 60) -> str:
     """자기 pid를 pid_file에 적고 오래 자는 프로세스를 셸의 자식으로 띄우는 명령.
     뒤에 `; true`를 붙여 셸이 exec로 자신을 바꾸지 못하게 한다(실제 리뷰어도 sh의 자식으로 돈다).
     in_background면 `&`로 띄워 셸은 바로 끝나고 자식만 출력 파이프를 쥔 채 남는다(`npm start & …` 같은 AC)."""
-    sleeper = f"{shlex.quote(sys.executable)} -c {shlex.quote(SLEEPER)} {shlex.quote(str(pid_file))}"
+    sleeper = f"{shlex.quote(sys.executable)} -c {shlex.quote(SLEEPER)} {shlex.quote(str(pid_file))} {seconds}"
     return f"{sleeper} & true" if in_background else f"{sleeper}; true"
+
+
+def _wait_for_file(path) -> str:
+    """다른 프로세스가 그 파일에 내용을 쓸 때까지 기다렸다가 내용을 돌려준다."""
+    deadline = time.monotonic() + PROCESS_WAIT_SEC
+    while time.monotonic() < deadline and not (path.exists() and path.read_text()):
+        time.sleep(0.05)
+    return path.read_text()
+
+
+def _end_group(pid: int) -> None:
+    """테스트가 띄운 프로세스 그룹을 뒤처리로 끝낸다(이미 끝났으면 아무 일도 하지 않는다)."""
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def _started_pid(pid_file) -> int:
@@ -586,6 +602,47 @@ class TestRunShell:
         with pytest.raises(subprocess.TimeoutExpired):
             rv.run_shell(command, tmp_path, timeout_sec=2)
 
+    def test_nothing_is_started_once_the_run_was_stopped(self, tmp_path):
+        # 기다리던 쪽이 끊긴 뒤에 차례가 온 명령은 띄우지 않는다. 띄우면 끝내 줄 쪽이 없는 프로세스가 된다.
+        started = rv.StartedProcesses()
+        started.stop()
+        with pytest.raises(rv.RunStopped):
+            rv.run_shell(f"touch {shlex.quote(str(tmp_path / 'ran'))}", tmp_path, timeout_sec=10, started=started)
+        assert not (tmp_path / "ran").exists()
+
+
+class TestStartedProcesses:
+    """띄운 프로세스는 등록부에서 꺼낸 쪽만 끝낸다. 중단하는 쪽과 기다리던 쪽이 같은 그룹을 두 번 끝내지 않게 한다."""
+
+    @pytest.fixture
+    def proc(self):
+        proc = subprocess.Popen("sleep 30", shell=True, start_new_session=True)
+        yield proc
+        _end_group(proc.pid)
+        proc.wait()
+
+    def test_stop_ends_what_was_registered_and_takes_it_over(self, proc):
+        started = rv.StartedProcesses()
+        assert started.add(proc)
+        started.stop()
+        assert _is_gone(proc.pid)
+        # 중단하는 쪽이 가져가 끝냈다. 기다리던 쪽은 다시 끝내지 않는다.
+        assert not started.discard(proc)
+
+    def test_registering_after_the_stop_is_refused(self, proc):
+        # 중단이 먼저면 등록되지 않는다. 띄운 쪽이 자기 프로세스를 끝내야 한다.
+        started = rv.StartedProcesses()
+        started.stop()
+        assert not started.add(proc)
+
+    def test_the_waiter_that_takes_its_process_back_owns_it(self, proc):
+        started = rv.StartedProcesses()
+        started.add(proc)
+        assert started.discard(proc)
+        started.stop()
+        # 기다리던 쪽이 먼저 꺼내 갔다. 중단하는 쪽은 그 프로세스를 건드리지 않는다.
+        assert proc.poll() is None
+
 
 class TestRunLocal:
     def test_timeout_reported_per_reviewer(self):
@@ -629,6 +686,53 @@ class TestRunLocal:
         parent.send_signal(signum)
         assert parent.wait(timeout=PROCESS_WAIT_SEC) == 128 + signum
         assert _is_gone(reviewer)
+
+    def test_termination_while_a_reviewer_is_being_started_ends_it_too(self, tmp_path):
+        # 종료 신호는 리뷰어를 띄우는 도중에도 온다. 띄우는 스레드가 프로세스를 넘겨받기 전에 부모가 정리를 끝내면
+        # 그 리뷰어는 아무도 끝내지 않는다. 부모는 리뷰어가 끝나거나 제한 시간이 될 때까지 나가지 못하고 사용량도 계속 나간다.
+        starting, started = tmp_path / "starting", tmp_path / "started"
+        script = ("import subprocess, sys, time; sys.path.insert(0, sys.argv[1]); import review\n"
+                  "launch = subprocess.Popen\n"
+                  "def slow_launch(*args, **kwargs):\n"
+                  "    open(sys.argv[3], 'w').write('1')\n"  # 테스트가 이것을 보고 종료 신호를 보낸다
+                  "    time.sleep(1)\n"                       # 그 사이 부모는 신호를 받고 정리를 끝낸다
+                  "    proc = launch(*args, **kwargs)\n"
+                  "    open(sys.argv[4], 'w').write(str(proc.pid))\n"
+                  "    return proc\n"
+                  "subprocess.Popen = slow_launch\n"
+                  "review.exit_on_termination()\n"
+                  "review.run_local({'claude': sys.argv[2]}, timeout_sec=60)\n")
+        parent = subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).parent), "sleep 30",
+                                   str(starting), str(started)])
+        try:
+            _wait_for_file(starting)
+            parent.send_signal(signal.SIGTERM)
+            assert parent.wait(timeout=PROCESS_WAIT_SEC) == 128 + signal.SIGTERM
+            assert _is_gone(int(_wait_for_file(started)))
+        finally:
+            parent.kill()
+            parent.wait()
+            if started.exists() and started.read_text():
+                _end_group(int(started.read_text()))
+
+    def test_interrupt_between_starting_reviewers_ends_the_ones_already_started(self, tmp_path):
+        # 리뷰어를 하나씩 띄우는 사이에 끊겨도(Ctrl-C) 이미 띄운 리뷰어를 끝내고 바로 나간다.
+        pid_file = tmp_path / "pid"
+        submit = rv.ThreadPoolExecutor.submit
+
+        def interrupted_before_the_second(pool, fn, command, *args, **kwargs):
+            if command == "second":
+                _started_pid(pid_file)  # 첫 리뷰어가 실제로 돌기 시작한 뒤에 끊긴다
+                raise KeyboardInterrupt
+            return submit(pool, fn, command, *args, **kwargs)
+
+        began = time.monotonic()
+        with patch.object(rv.ThreadPoolExecutor, "submit", interrupted_before_the_second), \
+                pytest.raises(KeyboardInterrupt):
+            rv.run_local({"claude": _sleeper_command(pid_file, seconds=8), "codex": "second"}, timeout_sec=60)
+        # 리뷰어가 스스로 끝날 때(8초)까지 기다리지 않는다.
+        assert time.monotonic() - began < PROCESS_WAIT_SEC
+        assert _is_gone(_started_pid(pid_file))
 
     def test_reviewers_do_not_inherit_the_effort_env_var(self, tmp_path, monkeypatch):
         # claude는 이 환경 변수를 --effort보다 먼저 본다. 셸에 걸어 둔 값이 리뷰어 설정을 덮으면 안 된다.
