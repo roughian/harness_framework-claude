@@ -473,8 +473,20 @@ class TestMain:
         monkeypatch.setattr(rp, "watch", watch)
         monkeypatch.setattr(sys, "argv", ["run_phases.py", "--watch", "--poll-sec", "5"])
         assert rp.main() == 0
-        watch.assert_called_once_with(repo, 3, 5.0, "high")
+        watch.assert_called_once_with(repo, 3, 5.0, "high", fixed_paths=[])
         self.launch.assert_not_called()
+
+    def test_watch_is_told_which_paths_hold_fixed_acceptance_tests(self, repo, monkeypatch):
+        # 목록(ac_files)에 없는 인수 테스트 폴더는 설정에서 온다. 넘기지 않으면 그 폴더를 바꾼 phase가 사람 없이 합쳐진다.
+        _git(repo, "add", "-A")
+        _commit(repo, "phases")
+        watch = MagicMock(return_value=0)
+        monkeypatch.setattr(rp, "watch", watch)
+        monkeypatch.setattr(rp.cfg, "load_config",
+                            lambda: {"parallel": {"max_worktrees": 3}, "fixed_ac_paths": ["tests/ac/"]})
+        monkeypatch.setattr(sys, "argv", ["run_phases.py", "--watch"])
+        assert rp.main() == 0
+        watch.assert_called_once_with(repo, 3, rp.WATCH_POLL_SEC, "high", fixed_paths=["tests/ac/"])
 
     def test_one_shot_run_points_out_phases_stuck_in_this_folder(self, repo, capsys):
         (repo / "phases" / "index.json").write_text(json.dumps(_index(_phase("a", "blocked"), _phase("b", "completed"))))
@@ -603,6 +615,38 @@ def _kept_review(base, head, level="low", score=10, blocking=0):
 
 def _statuses(root):
     return {p["dir"]: p["status"] for p in json.loads((root / "phases" / "index.json").read_text())["phases"]}
+
+
+AC_FILE = "tests/ac/test_a.py"
+AC_TEXT = "def test_a():\n    assert answer() == 42\n"
+WEAKENED = "import pytest\npytestmark = pytest.mark.skip\n"
+
+
+def _plan_fixed_ac(root, ac_files=(AC_FILE,), others=()):
+    """오케스트레이터가 phase a의 고정 AC를 정해 커밋한다: 정의의 ac_files, 그 파일들, 목록에 적지 않은 인수 테스트(others)."""
+    for rel in (*ac_files, *others):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(AC_TEXT)
+    (root / "phases" / "a" / "index.json").write_text(json.dumps(
+        {"phase": "a", "steps": [{"step": 0, "name": "s", "status": "pending", "ac": "pytest tests/ac",
+                                  "ac_files": list(ac_files)}]}, indent=2))
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "plan: fixed acceptance tests for a")
+
+
+def _finish_with_a_fix_commit(root, edited=(), added=(), deleted=()):
+    """phase a가 리뷰를 통과해 끝났다. 그 사이에 리뷰 수정 커밋이 준 파일을 고치고, 만들고, 지웠다.
+    마무리 커밋의 phases/a/index.json에는 ac_files가 남아 있지 않다(_settle이 정의를 새로 쓴다. worker도 그럴 수 있다)."""
+    wt = _start_work(root, "a")
+    for rel in (*edited, *added):
+        (wt / rel).parent.mkdir(parents=True, exist_ok=True)
+        (wt / rel).write_text(WEAKENED)
+    for rel in deleted:
+        (wt / rel).unlink()
+    _git(wt, "add", "-A")
+    _git(wt, "commit", "-q", "-m", "fix(a): address review findings")
+    _settle(root, "a")
+    return wt
 
 
 class TestMergePhase:
@@ -825,6 +869,97 @@ class TestMergePhase:
         error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
         assert error and "차단 지적 2건" in error
 
+    @staticmethod
+    def _is_untouched(root, *paths):
+        return (not (root / "src" / "a.txt").exists()
+                and all(not (root / rel).exists() or (root / rel).read_text() == AC_TEXT for rel in paths))
+
+    @pytest.mark.parametrize("how", ["edited", "deleted"])
+    def test_phase_that_changed_a_fixed_acceptance_test_is_left_for_a_person(self, pipeline, how):
+        # 리뷰 수정 세션이 고정 AC에 건너뛰기를 넣어도 검증 리뷰어가 놓치면 통과 기록이 남는다. 고정 AC가 처음 정한
+        # 그대로인지는 합치는 자리에서 한 번 더 본다. 목록은 시작 커밋의 정의에서 읽는다(끝 커밋의 정의에는 없다).
+        _plan_fixed_ac(pipeline)
+        wt = _finish_with_a_fix_commit(pipeline, **{how: [AC_FILE]})
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert error and "고정 AC" in error and AC_FILE in error
+        assert self._is_untouched(pipeline, AC_FILE) and (pipeline / AC_FILE).exists()
+
+    def test_acceptance_test_outside_the_list_is_fixed_when_its_folder_is_named_in_the_settings(self, pipeline):
+        # AC 커맨드는 ac_files에 적지 않은 파일의 테스트도 돌린다. 그 파일들이 모인 폴더는 설정(fixed_ac_paths)으로 지킨다.
+        shared = "tests/ac/test_shared.py"
+        _plan_fixed_ac(pipeline, others=[shared])
+        wt = _finish_with_a_fix_commit(pipeline, edited=[shared])
+        target = rp.current_branch(pipeline)
+        error = rp.merge_phase(pipeline, "a", wt, target, fixed_paths=["tests/ac/"])
+        assert error and "고정 AC" in error and shared in error and AC_FILE not in error
+        assert self._is_untouched(pipeline, shared)
+        # 목록에도 설정에도 없는 파일은 고정 AC가 아니다.
+        assert rp.merge_phase(pipeline, "a", wt, target) is None
+
+    def test_file_added_under_a_fixed_folder_counts_as_a_change(self, pipeline):
+        _plan_fixed_ac(pipeline)
+        wt = _finish_with_a_fix_commit(pipeline, added=["tests/ac/nested/test_new.py"])
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline), fixed_paths=["tests/ac"])
+        assert error and "tests/ac/nested/test_new.py" in error
+        assert self._is_untouched(pipeline, "tests/ac/nested/test_new.py")
+
+    def test_fixed_acceptance_test_that_was_moved_is_named_by_both_its_names(self, pipeline):
+        # 옮기기만 해도 AC 커맨드가 그 테스트를 더는 찾지 못할 수 있다. 사람이 무엇이 어디로 갔는지 보게 두 이름을 다 낸다.
+        _plan_fixed_ac(pipeline)
+        wt = _start_work(pipeline, "a")
+        _git(wt, "mv", AC_FILE, "tests/ac/renamed_test.py")
+        _git(wt, "commit", "-q", "-m", "fix(a): address review findings")
+        _settle(pipeline, "a")
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline), fixed_paths=["tests/ac/"])
+        assert error and AC_FILE in error and "tests/ac/renamed_test.py" in error
+        assert self._is_untouched(pipeline, AC_FILE) and (pipeline / AC_FILE).exists()
+
+    def test_fixed_path_git_cannot_compare_is_not_taken_for_unchanged(self, pipeline):
+        # 저장소 밖을 가리키는 경로처럼 git이 견주지 못하는 값은 "바뀐 것이 없다"가 아니다.
+        _plan_fixed_ac(pipeline, ac_files=["../outside/test_a.py"])
+        wt = _finish_with_a_fix_commit(pipeline)
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert error and "고정 AC" in error and "확인하지 못했다" in error
+        assert not (pipeline / "src" / "a.txt").exists()
+
+    def test_phase_that_left_the_fixed_acceptance_tests_alone_is_merged(self, pipeline):
+        _plan_fixed_ac(pipeline, others=["tests/ac/test_shared.py"])
+        wt = _finish_with_a_fix_commit(pipeline, edited=["tests/unit/test_a.py"])
+        assert rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline), fixed_paths=["tests/ac/"]) is None
+        assert (pipeline / "src" / "a.txt").exists() and (pipeline / "tests" / "unit" / "test_a.py").exists()
+
+    @pytest.mark.parametrize("edited, is_merged", [("tests/ac/[id].test.tsx", False), ("tests/ac/i.test.tsx", True)])
+    def test_fixed_file_is_matched_by_its_name_as_written(self, pipeline, edited, is_merged):
+        # 이름의 [ ] * ? 를 git이 패턴으로 읽으면 `[id].test.tsx`는 `i.test.tsx`를 가리키고 정작 그 파일은 놓친다.
+        _plan_fixed_ac(pipeline, ac_files=["tests/ac/[id].test.tsx"], others=["tests/ac/i.test.tsx"])
+        wt = _finish_with_a_fix_commit(pipeline, edited=[edited])
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert (error is None) is is_merged
+        assert is_merged or ("고정 AC" in error and edited in error)
+
+    @pytest.mark.parametrize("definition", [
+        "{",                                                              # JSON이 아니다
+        json.dumps({"phase": "a"}),                                       # steps가 없다
+        json.dumps({"phase": "a", "steps": [{"ac_files": AC_FILE}]}),     # 목록이 아니라 글자 하나
+        json.dumps({"phase": "a", "steps": [{"ac_files": [AC_FILE, 3]}]}),
+        None,                                                             # 파일이 없다
+    ])
+    def test_phase_whose_definition_cannot_be_read_at_its_start_is_left_for_a_person(self, pipeline, definition):
+        # 어느 파일이 고정 AC인지 모르면 그것이 그대로인지도 알 수 없다. 모르는 채 합치지 않는다.
+        index = pipeline / "phases" / "a" / "index.json"
+        if definition is None:
+            index.unlink()
+        else:
+            index.write_text(definition)
+        _git(pipeline, "add", "-A")
+        _git(pipeline, "commit", "-q", "-m", "plan: a definition nobody can read")
+        wt = _start_work(pipeline, "a")
+        (wt / "phases" / "a").mkdir(exist_ok=True)
+        _settle(pipeline, "a")
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert error and "phases/a/index.json" in error and "고정 AC" in error
+        assert not (pipeline / "src" / "a.txt").exists()
+
     def test_merges_the_commit_that_was_checked_not_what_the_branch_points_to_later(self, pipeline, monkeypatch):
         # 확인과 merge 사이에 브랜치에 커밋이 더 붙어도, 합쳐지는 것은 리뷰어가 본 그 커밋이다.
         _start_work(pipeline, "a")
@@ -930,7 +1065,7 @@ class TestWatch:
         # 그 phase는 계속 "끝나서 merge를 기다리는" 것으로 보인다. 볼 때마다 다시 합치면 끝나지 않는다.
         merges = []
 
-        def merge_that_leaves_it_pending(root, name, worktree, target, max_risk):
+        def merge_that_leaves_it_pending(root, name, worktree, target, max_risk, fixed_paths):
             merges.append(name)
             assert len(merges) < 10, "같은 phase를 되풀이해 merge한다"
 
@@ -1015,6 +1150,16 @@ class TestWatch:
         assert self.started == ["a", "b"] and _statuses(pipeline) == {"a": "pending", "b": "completed", "c": "pending"}
         out = capsys.readouterr().out
         assert "위험도 critical" in out and "c: a 끝나기를 기다림" in out
+
+    def test_phase_that_changed_fixed_acceptance_tests_waits_for_a_person(self, pipeline, capsys):
+        # 고정 AC를 바꾼 phase는 리뷰를 통과했어도 합치지 않는다. 그것을 기다리던 phase도 그 위에서 시작하지 않는다.
+        _plan_fixed_ac(pipeline, others=["tests/ac/test_shared.py"])
+        self.files["a"] = {"src/a.txt": "a\n", "tests/ac/test_shared.py": WEAKENED}
+        assert rp.watch(pipeline, 3, 0, sleep=self.naps.append, fixed_paths=["tests/ac/"]) == 1
+        assert self.started == ["a", "b"] and _statuses(pipeline) == {"a": "pending", "b": "completed", "c": "pending"}
+        out = capsys.readouterr().out
+        assert "고정 AC" in out and "tests/ac/test_shared.py" in out and "c: a 끝나기를 기다림" in out
+        assert (pipeline / "tests" / "ac" / "test_shared.py").read_text() == AC_TEXT
 
     def test_risk_limit_from_the_settings_is_respected(self, pipeline):
         self.outcome["a"] = {"review": {**PASSED, "risk_level": "high", "risk_score": 41}}

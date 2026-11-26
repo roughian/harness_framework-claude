@@ -10,6 +10,7 @@
   이유: 한 묶음이 끝날 때마다 누군가 merge하고 다시 실행해 주기를 기다리면, 그 사이가 통째로 빈 시간이 된다.
   합치는 것은 리뷰 게이트를 통과한 커밋이고(그 커밋의 최신 리뷰 결과가 합치려는 범위를 본 것이고 차단 지적이 없어야 한다)
   위험도가 parallel.auto_merge_max_risk(기본 high) 이하인 phase뿐이다.
+  고정 AC(step의 ac_files, 설정의 fixed_ac_paths 아래 파일)를 바꾼 phase는 리뷰를 통과했어도 합치지 않고 사람에게 넘긴다.
   합치기 전에 충돌을 메모리에서 먼저 확인하므로, 충돌하는 phase 때문에 이 폴더가 바뀌는 일은 없다.
 --watch 없이는 한 번 띄우고 끝난다. 앞선 phase를 merge한 뒤 다시 실행하면 다음 묶음이 시작된다.
 
@@ -228,6 +229,39 @@ def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
     return r.returncode == 0
 
 
+def fixed_ac_of(root: Path, start: str, name: str, fixed_paths=()) -> Optional[list]:
+    """이 phase의 고정 AC 경로: 모든 step의 ac_files와 설정의 fixed_ac_paths. phase 정의를 읽을 수 없으면 None.
+    ac_files는 합치려는 범위의 시작 커밋(start)에 있는 정의에서 읽는다. worktree나 끝 커밋의 index.json은 그 phase의
+    worker가 고칠 수 있는 파일이라, 거기서 읽으면 AC를 고친 쪽이 목록에서 그 파일을 빼는 것으로 확인을 피할 수 있다."""
+    try:
+        steps = json.loads(_git_out(root, "show", f"{start}:phases/{name}/index.json"))["steps"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(steps, list):
+        return None
+    listed = []
+    for step in steps:
+        files = step.get("ac_files") if isinstance(step, dict) else None
+        # 목록이 아닌 값(글자 하나로 적은 경로 등)을 그대로 돌리면 엉뚱한 경로들을 보게 된다. 읽을 수 없는 정의로 본다.
+        if not isinstance(step, dict) or not isinstance(files or [], list):
+            return None
+        if any(not isinstance(path, str) or not path for path in files or []):
+            return None
+        listed += files or []
+    return list(dict.fromkeys([*listed, *fixed_paths]))
+
+
+def changed_between(root: Path, start: str, head: str, paths: list) -> Optional[list]:
+    """start와 head 사이에 paths(폴더·파일) 아래에서 고치거나 만들거나 지운 파일. 확인하지 못했으면 None.
+    경로는 적힌 글자 그대로 맞춘다(--literal-pathspecs). `[id].test.tsx` 같은 이름의 [ ] * ? 를 git이 패턴으로 읽으면
+    다른 파일(`i.test.tsx`)까지 가리킨다. 옮긴 파일은 지운 이름과 새 이름을 둘 다 낸다(--no-renames)."""
+    r = subprocess.run(["git", "--literal-pathspecs", "diff", "--name-only", "--no-renames", "-z", start, head,
+                        "--", *paths], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        return None
+    return [path for path in r.stdout.split("\0") if path]
+
+
 def is_merging(root: Path) -> bool:
     return bool(_git_out(root, "rev-parse", "-q", "--verify", "MERGE_HEAD"))
 
@@ -248,9 +282,10 @@ def merge_conflicts(root: Path, target: str, branch: str) -> tuple:
 
 
 def merge_phase(root: Path, name: str, worktree: Path, target: str,
-                max_risk: str = cfg.DEFAULT_AUTO_MERGE_MAX_RISK) -> Optional[str]:
+                max_risk: str = cfg.DEFAULT_AUTO_MERGE_MAX_RISK, fixed_paths=()) -> Optional[str]:
     """끝난 phase의 브랜치를 target에 merge한다. 했으면 None, 못 했으면 사람이 읽을 이유.
     리뷰 게이트를 통과한 커밋이고, 그 커밋의 최신 리뷰 결과가 합치려는 범위를 본 것이며 차단 지적이 없고,
+    그 범위가 고정 AC(step의 ac_files와 fixed_paths: 설정의 fixed_ac_paths)를 바꾸지 않았고,
     위험도가 max_risk 이하일 때만 합친다.
     못 합칠 때는 이 폴더에 있던 것(커밋하지 않은 변경, 사람이 하던 merge)을 건드리지 않는다."""
     head = reviewed_tip(root, name, target)
@@ -284,6 +319,22 @@ def merge_phase(root: Path, name: str, worktree: Path, target: str,
             return (f"그 커밋의 리뷰 결과는 합치려는 범위와 다른 범위를 본 것이다(리뷰한 범위 {seen_from[:7]}..{head[:7]}, "
                     f"합치려는 범위 {start[:7]}..{head[:7]}). 차단 건수와 위험도가 이 phase 전체의 것이 아니다. "
                     f"{kept}을 확인하고 사람이 정한다")
+    # 고정 AC는 오케스트레이터가 먼저 써 두고 worker는 고치지 못하는 인수 테스트다. 이 phase의 커밋이 그것을 바꿨다면
+    # (리뷰 수정 세션이 건너뛰기를 넣었다, 사람이 도중에 고쳤다) 통과한 AC는 처음 정한 그 AC가 아니다. 리뷰어는 읽기만
+    # 하므로 놓칠 수 있고, 받아들일 변경인지는 여기서 가릴 수 없다. 누가 바꿨든 합치지 않고 사람에게 넘긴다.
+    fixed = fixed_ac_of(root, start, name, fixed_paths)
+    if fixed is None:
+        return (f"시작 커밋({start[:7]})의 phases/{name}/index.json을 읽을 수 없어, 어느 파일이 고정 AC인지 몰라 "
+                "그것이 그대로인지 확인하지 못했다. phase 정의를 확인하고 사람이 정한다")
+    if fixed:
+        changed = changed_between(root, start, head, fixed)
+        if changed is None:
+            return (f"고정 AC({', '.join(fixed)})가 그대로인지 확인하지 못했다(git diff 실패). "
+                    "저장소 상태를 확인하고 사람이 정한다")
+        if changed:
+            return (f"이 phase가 고정 AC를 바꿨다({', '.join(changed)}). worker와 리뷰 수정 세션이 고칠 수 없는 인수 테스트다. "
+                    f"git diff {start[:7]} {head[:7]} -- <파일>로 바뀐 내용을 확인하고, 받아들일 변경이면 "
+                    f"feat-{name}를 직접 merge한다")
     level, _ = risk_of(result)
     allowed = cfg.AUTO_MERGE_RISK_LEVELS[:cfg.AUTO_MERGE_RISK_LEVELS.index(max_risk) + 1]
     if level not in allowed:
@@ -494,10 +545,11 @@ def run_once(root: Path, limit: int, dry_run: bool) -> int:
 
 
 def watch(root: Path, limit: int, poll_sec: float = WATCH_POLL_SEC,
-          max_risk: str = cfg.DEFAULT_AUTO_MERGE_MAX_RISK, sleep=time.sleep) -> int:
+          max_risk: str = cfg.DEFAULT_AUTO_MERGE_MAX_RISK, sleep=time.sleep, fixed_paths=()) -> int:
     """끝날 때까지 돈다: 띄우기 → 기다리기 → 리뷰를 통과한 phase를 merge → 다음 묶음 띄우기.
     돌고 있는 phase도 새로 띄울 phase도 없으면 결과를 모아 알리고 끝난다. 상태를 따로 들고 있지 않으므로,
-    도중에 끊겨도 다시 실행하면 돌고 있는 phase와 끝난 phase를 worktree에서 읽어 이어 간다."""
+    도중에 끊겨도 다시 실행하면 돌고 있는 phase와 끝난 phase를 worktree에서 읽어 이어 간다.
+    fixed_paths: step의 ac_files 말고도 고정 AC로 다룰 경로(설정의 fixed_ac_paths). 이것을 바꾼 phase는 합치지 않는다."""
     target = current_branch(root)
     if not target:
         print("오류: 이 폴더가 브랜치 위에 있지 않다(detached HEAD). phase를 합칠 브랜치로 옮긴 뒤 다시 실행한다")
@@ -515,7 +567,7 @@ def watch(root: Path, limit: int, poll_sec: float = WATCH_POLL_SEC,
                     if state == "completed" and name not in problems and name not in tried]
         for name, path in finished:
             tried.add(name)
-            error = merge_phase(root, name, path, target, max_risk)
+            error = merge_phase(root, name, path, target, max_risk, fixed_paths)
             if error:
                 problems[name] = error
                 print(f"merge 못 함: {name} (이유는 끝날 때 모아 알린다)")
@@ -612,7 +664,8 @@ def main() -> int:
     config = cfg.load_config()
     limit = config.get("parallel", {}).get("max_worktrees", DEFAULT_MAX_WORKTREES)
     if args.watch and not args.dry_run:
-        return watch(ROOT, limit, args.poll_sec, cfg.auto_merge_max_risk(config))
+        return watch(ROOT, limit, args.poll_sec, cfg.auto_merge_max_risk(config),
+                     fixed_paths=cfg.fixed_ac_paths(config))
     return run_once(ROOT, limit, args.dry_run)
 
 
