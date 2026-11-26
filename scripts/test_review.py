@@ -1382,6 +1382,16 @@ class TestStatusAndCache:
         assert rv.load_result(HEAD_SHA)["range_start"] == base
         assert [line.split()[:2] for line in rv.PASSED_FILE.read_text().splitlines()] == [[base, HEAD_SHA]]
 
+    def test_blocked_work_tree_review_takes_the_pass_back_whatever_its_base(self, tmp_path, monkeypatch):
+        # 통과했던 커밋을, 조상이 아닌 기준으로 다시 리뷰했더니 차단 지적이 나왔다. 어느 범위를 봤는지는 말할 수 없어도
+        # 그 커밋에서 고칠 것이 나온 것은 사실이다. 예전 통과를 그대로 두면 자동 merge와 pre-push가 그 커밋을 계속 승인한다.
+        rv.keep_result({"blocking": 0, "risk": {"level": "low", "score": 3}}, "b" * 40, HEAD_SHA)
+        monkeypatch.setattr(rv, "resolve_commit", lambda ref: "c" * 40 if ref == "main" else HEAD_SHA)
+        monkeypatch.setattr(rv, "is_ancestor", lambda ancestor, descendant: False)
+        assert self._review(tmp_path, [_finding(priority=1)], head=None)["blocking"] == 1
+        assert rv.load_result(HEAD_SHA)["blocking"] == 1 and "range_start" not in rv.load_result(HEAD_SHA)
+        assert not rv.PASSED_FILE.read_text().strip()
+
     def test_work_tree_review_against_a_base_that_is_no_ancestor_is_not_kept(self, tmp_path, monkeypatch):
         # 기준이 HEAD의 조상이 아니면 리뷰어는 기준의 '내용'과 견준 차이를 본다. 같은 변경이 양쪽에 있으면 빈 diff다.
         # 둘이 갈라진 곳부터를 통과로 남기면 아무도 보지 않은 변경이 통과가 되고, 그 결과의 위험도가 전체의 것으로 읽힌다.

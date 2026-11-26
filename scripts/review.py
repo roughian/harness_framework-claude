@@ -887,13 +887,16 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
     if head:
         # 커밋을 준 리뷰는 `기준...head`를 본다: 둘이 갈라진 커밋부터다.
         keep_result(merged, _range_start(base_commit, reviewed_head), reviewed_head)
-    elif (is_commit_at_start and is_worktree_clean() and resolve_commit("HEAD") == reviewed_head
-          and is_ancestor(base_commit, reviewed_head)):
-        # 작업 트리를 본 리뷰는 `git diff <기준>`을 본다. 그것이 '기준..HEAD' 범위의 리뷰인 것은, 시작할 때도 끝날 때도
-        # 트리가 깨끗하고 그 사이 HEAD가 그대로였으며(끝에만 보면 도는 동안 커밋된 변경이 시작 때 HEAD의 결과로 남는다)
-        # 기준이 HEAD의 조상일 때뿐이다. 조상이 아니면 리뷰어는 기준의 내용과 견준 차이를 본 것이라, 둘이 갈라진 곳부터를
-        # 통과로 남기면 보지 않은 변경(기준에도 똑같이 들어 있는 변경)까지 통과가 된다.
-        keep_result(merged, base_commit, reviewed_head)
+    elif is_commit_at_start and is_worktree_clean() and resolve_commit("HEAD") == reviewed_head:
+        # 작업 트리를 본 리뷰는 `git diff <기준>`을 본다. 시작할 때도 끝날 때도 트리가 깨끗하고 그 사이 HEAD가 그대로였으면
+        # 그 커밋을 본 것이다(끝에만 보면 도는 동안 커밋된 변경이 시작 때 HEAD의 결과로 남는다).
+        if is_ancestor(base_commit, reviewed_head):
+            keep_result(merged, base_commit, reviewed_head)
+        elif merged["blocking"]:
+            # 기준이 HEAD의 조상이 아니면 '기준..HEAD' 범위의 리뷰가 아니다. 리뷰어는 기준의 내용과 견준 차이를 봤고,
+            # 둘이 갈라진 곳부터를 통과로 남기면 보지 않은 변경(기준에도 똑같이 든 변경)까지 통과가 된다. 그래서 통과는
+            # 남기지 않는다. 차단은 다르다: 범위는 몰라도 이 커밋에서 고칠 것이 나왔으므로 결과를 보관하고 예전 통과를 지운다.
+            keep_result(merged, "", reviewed_head)
     return merged
 
 

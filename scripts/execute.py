@@ -1076,7 +1076,8 @@ class StepExecutor:
             # 이 리뷰는 작업 폴더를 기준 커밋과 견준 것이다(git diff <기준>). 기준이 이 브랜치의 조상일 때만 '기준..HEAD'
             # 범위의 리뷰다. 조상이 아니면(기준 브랜치가 따로 나아갔다) 무엇을 봤는지 범위로 말할 수 없어 통과로 남기지 않는다.
             if self._run_git("merge-base", "--is-ancestor", base, head).returncode != 0:
-                print("  ! 리뷰 기준이 이 브랜치의 조상이 아니어서 통과 기록을 남기지 않습니다. push할 때 다시 리뷰합니다.")
+                print("  ! 리뷰 기준이 이 브랜치의 조상이 아니어서 통과 기록을 남기지 않습니다. "
+                      "기준 브랜치를 이 브랜치에 합친 뒤 다시 리뷰해야 통과로 남습니다(--watch는 이 phase를 합치지 않습니다).")
             else:
                 # 결과 보관과 통과 기록을 한 번에 한다. 따로 하면 같은 커밋의 다른 리뷰와 엇갈릴 때 둘이 다른 말을 한다.
                 review.keep_result(review_result, self._run_git("merge-base", base, head).stdout.strip(), head)
