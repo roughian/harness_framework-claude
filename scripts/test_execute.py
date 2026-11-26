@@ -616,6 +616,8 @@ def git_log(executor):
         calls.append(args)
         if args[:2] == ("diff", "--cached"):
             return MagicMock(returncode=1, stdout="", stderr="")
+        if args[0] == "status":
+            return MagicMock(returncode=0, stdout="", stderr="")   # 커밋되지 않은 변경 없음
         return MagicMock(returncode=0, stdout="abc1234\n", stderr="")
 
     executor._run_git = fake_git
@@ -1292,7 +1294,8 @@ class TestUsageLimit:
              patch.object(executor, "_block_phase", side_effect=SystemExit(2)) as block, pytest.raises(SystemExit):
             executor._fix_review_findings({})
         assert "사용량 한도" in block.call_args.args[0]
-        executor._run_git.assert_not_called()
+        # 고친 것이 없으니 커밋하지 않는다(세션 전에 고정 AC 경로를 살피는 git status는 한다).
+        assert not [call for call in executor._run_git.call_args_list if call.args[0] in ("add", "commit")]
 
 
 # ---------------------------------------------------------------------------
@@ -1437,12 +1440,14 @@ class TestFixedAc:
 
 
 AC_SCRIPT = "tests/ac/check.sh"
+AC_UNLISTED = "tests/ac/conventions.sh"
 
 
 @pytest.fixture
 def ac_repo(executor, tmp_project, phase_dir, top_index):
     """고정 AC(src.txt가 old여야 통과하는 셸 스크립트)가 커밋된 실제 git 저장소. step은 모두 끝났고 리뷰 게이트 차례다.
-    수정 세션 뒤의 커밋에 무엇이 실리는지 git으로 직접 본다. 반환: git 명령을 돌리는 함수."""
+    수정 세션 뒤의 커밋에 무엇이 실리는지 git으로 직접 본다. 같은 폴더에는 어느 step의 ac_files에도 없는 인수 테스트가
+    하나 더 있다(AC 커맨드는 폴더째 돌리므로 이 파일도 판정에 쓰인다). 반환: git 명령을 돌리는 함수."""
     def git(*args):
         return subprocess.run(["git", *args], cwd=tmp_project, capture_output=True, text=True, check=True).stdout.strip()
 
@@ -1451,20 +1456,23 @@ def ac_repo(executor, tmp_project, phase_dir, top_index):
     git("config", "user.name", "t")
     (tmp_project / AC_SCRIPT).parent.mkdir(parents=True)
     (tmp_project / AC_SCRIPT).write_text("grep -q old src.txt\n")
+    (tmp_project / AC_UNLISTED).write_text("test -f src.txt\n")
     (tmp_project / "src.txt").write_text("old\n")
     index = json.loads((phase_dir / "index.json").read_text())
-    index["steps"][2].update(status="completed", ac=f"sh {AC_SCRIPT}", ac_files=[AC_SCRIPT])
+    index["steps"][2].update(status="completed", ac=f"sh {AC_SCRIPT} && sh {AC_UNLISTED}", ac_files=[AC_SCRIPT])
     (phase_dir / "index.json").write_text(json.dumps(index))
     git("add", "-A")
     git("commit", "-q", "-m", "start")
     index["ac_base"] = git("rev-parse", "HEAD")
     (phase_dir / "index.json").write_text(json.dumps(index))
     git("commit", "-q", "-am", "steps done")
+    # 저장소의 설정값에 기대지 않는다(프로젝트마다 인수 테스트 폴더가 다르다).
+    executor._config = {**executor._config, "fixed_ac_paths": ["tests/ac/"]}
     return git
 
 
 def _fix_session(tmp_project, **files):
-    """수정 세션 대역: 준 파일을 그 내용으로 고치고 끝난다."""
+    """수정 세션 대역: 준 파일을 그 내용으로 고치고(없으면 만들고) 끝난다."""
     def run(prompt):
         for rel, text in files.items():
             (tmp_project / rel).write_text(text)
@@ -1472,8 +1480,12 @@ def _fix_session(tmp_project, **files):
     return MagicMock(side_effect=run)
 
 
+def _blocked_reason(executor):
+    return json.loads(executor._index_file.read_text())["blocked_reason"]
+
+
 class TestFixedAcAfterReviewFix:
-    """리뷰 수정 세션의 커밋도 step의 커밋과 같은 기준을 지난다: 고정 AC 파일은 기준 커밋 그대로이고 그 AC가 통과한다.
+    """리뷰 수정 세션의 커밋도 step의 커밋과 같은 기준을 지난다: 고정 AC는 그대로이고 그 AC가 통과한다.
     step만 이 기준을 지나면, 수정 세션이 AC를 느슨하게 고치거나 깨뜨린 채 리뷰를 통과해 사람 없이 합쳐진다."""
 
     def test_fixed_ac_edited_by_the_fix_session_is_not_committed(self, executor, ac_repo, tmp_project):
@@ -1484,15 +1496,23 @@ class TestFixedAcAfterReviewFix:
         assert (tmp_project / AC_SCRIPT).read_text() == "grep -q old src.txt\n"
         assert ac_repo("status", "--porcelain") == ""
 
+    def test_acceptance_test_no_step_lists_is_put_back_too(self, executor, ac_repo, tmp_project):
+        # AC 커맨드는 ac_files에 없는 파일의 테스트도 돌린다. 목록에 있는 파일만 되돌리면 이 파일을 느슨하게 고친 수정이
+        # 그대로 커밋된다. 설정의 fixed_ac_paths 아래는 목록에 없어도 고정 AC다.
+        executor._run_claude = _fix_session(tmp_project, **{AC_UNLISTED: "exit 0\n", "src.txt": "old, tidied\n"})
+        executor._fix_review_findings(_merged(blocking=1))
+        assert ac_repo("show", "--name-only", "--format=", "HEAD").splitlines() == ["src.txt"]
+        assert (tmp_project / AC_UNLISTED).read_text() == "test -f src.txt\n"
+
     def test_fix_that_passes_only_with_an_edited_ac_blocks_the_phase(self, executor, ac_repo, tmp_project):
         # 수정이 동작을 바꾸고 AC도 거기에 맞춰 고쳤다. AC를 되돌리면 실패한다. 맞는 쪽이 어느 것인지는 사람이 정한다.
         executor._run_claude = _fix_session(tmp_project, **{AC_SCRIPT: "grep -q new src.txt\n", "src.txt": "new\n"})
         with pytest.raises(SystemExit) as exc:
             executor._fix_review_findings(_merged(blocking=1))
         assert exc.value.code == 2
-        reason = json.loads(executor._index_file.read_text())["blocked_reason"]
-        assert "고정 AC 실패" in reason and "step 2 ui" in reason and AC_SCRIPT in reason and "ac_base" in reason
-        # 수정은 커밋돼 있고 AC는 기준 커밋 그대로다. 작업 폴더에 남은 것은 막힘을 적은 phases/의 기록뿐이다.
+        reason = _blocked_reason(executor)
+        assert "고정 AC 실패" in reason and "step 2 ui" in reason and AC_SCRIPT in reason and "되돌렸다" in reason
+        # 수정은 커밋돼 있고 AC는 그대로다. 작업 폴더에 남은 것은 막힘을 적은 phases/의 기록뿐이다.
         assert (tmp_project / AC_SCRIPT).read_text() == "grep -q old src.txt\n"
         assert ac_repo("show", "--name-only", "--format=", "HEAD~1").splitlines() == ["src.txt"]
         assert ac_repo("log", "-2", "--format=%s").splitlines() == ["docs(progress): mvp blocked",
@@ -1505,19 +1525,66 @@ class TestFixedAcAfterReviewFix:
         with pytest.raises(SystemExit) as exc:
             executor._fix_review_findings(_merged(blocking=1))
         assert exc.value.code == 2
-        reason = json.loads(executor._index_file.read_text())["blocked_reason"]
-        assert "고정 AC 실패" in reason and "ac_base" not in reason
+        assert "고정 AC 실패" in _blocked_reason(executor) and "되돌렸다" not in _blocked_reason(executor)
 
     def test_fix_that_keeps_the_fixed_ac_passing_goes_on(self, executor, ac_repo, tmp_project):
         executor._run_claude = _fix_session(tmp_project, **{"src.txt": "old, fixed\n"})
         executor._fix_review_findings(_merged(blocking=1))
         assert "blocked_reason" not in json.loads(executor._index_file.read_text())
 
+    def test_every_fixed_ac_is_put_back_before_any_ac_runs(self, executor, ac_repo, tmp_project, phase_dir):
+        # step 1의 AC는 step 2가 고정 파일로 등록한 기댓값을 읽는다. 되돌리기와 실행을 step마다 번갈아 하면 step 1의 AC가
+        # 수정 세션이 고친 기댓값으로 통과하고, 그 뒤에 기댓값이 되돌려져 최종 커밋에서는 실패하는 AC가 통과로 남는다.
+        index = json.loads((phase_dir / "index.json").read_text())
+        index["steps"][1].update(ac=f"sh {AC_SCRIPT}")
+        index["steps"][2].update(ac="true")
+        (phase_dir / "index.json").write_text(json.dumps(index))
+        ac_repo("commit", "-q", "-am", "an earlier step reads a later step's fixed file")
+        executor._run_claude = _fix_session(tmp_project, **{AC_SCRIPT: "grep -q new src.txt\n", "src.txt": "new\n"})
+        with pytest.raises(SystemExit):
+            executor._fix_review_findings(_merged(blocking=1))
+        assert "step 1 core" in _blocked_reason(executor)
+
+    def test_new_file_the_session_puts_among_the_fixed_ac_is_not_committed(self, executor, ac_repo, tmp_project):
+        # 새 파일은 되돌릴 원본이 없다. 지우지 않고 커밋에서 빼 둔 채 멈춘다(인수 테스트를 더할지는 오케스트레이터가 정한다).
+        executor._run_claude = _fix_session(tmp_project, **{"tests/ac/extra.sh": "exit 0\n", "src.txt": "old, fixed\n"})
+        with pytest.raises(SystemExit) as exc:
+            executor._fix_review_findings(_merged(blocking=1))
+        assert exc.value.code == 2 and "tests/ac/extra.sh" in _blocked_reason(executor)
+        assert ac_repo("show", "--name-only", "--format=", "HEAD~1").splitlines() == ["src.txt"]
+        assert (tmp_project / "tests/ac/extra.sh").read_text() == "exit 0\n"
+        assert "tests/ac/extra.sh" not in ac_repo("ls-files")
+
+    def test_fix_session_is_not_run_over_fixed_ac_edits_that_were_already_there(self, executor, ac_repo, tmp_project):
+        # 세션 전에 있던 변경(사람이 고치던 AC)과 세션이 만든 변경은 나중에 가릴 수 없다. 섞이기 전에 멈춘다.
+        (tmp_project / AC_SCRIPT).write_text("grep -q old src.txt  # 손으로 고치는 중\n")
+        executor._run_claude = _fix_session(tmp_project, **{"src.txt": "old, fixed\n"})
+        with pytest.raises(SystemExit) as exc:
+            executor._fix_review_findings(_merged(blocking=1))
+        assert exc.value.code == 2 and not executor._run_claude.called
+        assert AC_SCRIPT in _blocked_reason(executor)
+        assert "손으로 고치는 중" in (tmp_project / AC_SCRIPT).read_text()
+
     def test_fix_prompt_tells_the_session_to_leave_fixed_ac_alone(self, executor, ac_repo, tmp_project):
         executor._run_claude = _fix_session(tmp_project)
         executor._fix_review_findings(_merged(blocking=1))
         prompt = executor._run_claude.call_args.args[0]
-        assert "SQL injection" in prompt and AC_SCRIPT in prompt and "고치지 마라" in prompt
+        assert "SQL injection" in prompt and f"- {AC_SCRIPT}\n" in prompt and "- tests/ac/\n" in prompt
+        assert "고치거나" in prompt and "새 파일을 만들지 마라" in prompt
+
+    def test_rerun_after_a_block_keeps_fixed_ac_edits_made_by_hand_and_stops(self, executor, ac_repo, tmp_project):
+        # 막힌 사이에 사람이 AC를 고치고 커밋하지 않았다. 기준 커밋으로 되돌리면 그 작업이 사라진다.
+        # 어느 파일인지 알리고 그대로 둔 채 멈춘다. 목록에 없는 인수 테스트도 같다.
+        (executor._phase_dir / "review.json").write_text(json.dumps(_merged(blocking=1)))
+        (tmp_project / AC_SCRIPT).write_text("grep -q new src.txt\n")
+        (tmp_project / AC_UNLISTED).write_text("test -s src.txt\n")
+        ac_repo("add", AC_UNLISTED)   # 스테이징만 한 것도 커밋되지 않은 변경이다
+        with patch.object(ex.review, "run_review") as run_review, pytest.raises(SystemExit) as exc:
+            executor._review_phase()
+        assert exc.value.code == 2 and not run_review.called
+        assert AC_SCRIPT in _blocked_reason(executor) and AC_UNLISTED in _blocked_reason(executor)
+        assert (tmp_project / AC_SCRIPT).read_text() == "grep -q new src.txt\n"
+        assert (tmp_project / AC_UNLISTED).read_text() == "test -s src.txt\n"
 
     def test_rerun_after_a_block_checks_the_fixed_ac_before_reviewing(self, executor, ac_repo, tmp_project):
         # 막힌 뒤 사람이 고친 것도 같은 기준을 지난다. AC가 깨진 채 다시 실행하면 검증 리뷰만 통과해 완료가 된다.
@@ -1527,21 +1594,17 @@ class TestFixedAcAfterReviewFix:
         with patch.object(ex.review, "run_review") as run_review, pytest.raises(SystemExit) as exc:
             executor._review_phase()
         assert exc.value.code == 2 and not run_review.called
-        assert "고정 AC 실패" in json.loads(executor._index_file.read_text())["blocked_reason"]
+        assert "고정 AC 실패" in _blocked_reason(executor)
 
-    def test_rerun_after_the_orchestrator_replaced_the_ac_judges_by_the_new_ac(self, executor, ac_repo, tmp_project):
-        # AC가 틀렸다고 정했으면 오케스트레이터가 AC를 고쳐 커밋하고 ac_base를 지운다. 그 커밋이 새 기준이 되고,
-        # 기준이 없다고 확인을 건너뛰지 않는다(새 AC가 실패하면 여전히 막힌다).
+    def test_rerun_after_the_orchestrator_committed_a_new_ac_judges_by_it(self, executor, ac_repo, tmp_project):
+        # AC가 틀렸다고 정했으면 오케스트레이터가 AC를 고쳐 커밋한다. 커밋된 AC는 그대로 두고 그것으로 판정한다.
         (executor._phase_dir / "review.json").write_text(json.dumps(_merged(blocking=1)))
         (tmp_project / AC_SCRIPT).write_text("grep -q new src.txt\n")
-        index = json.loads(executor._index_file.read_text())
-        del index["ac_base"]
-        executor._index_file.write_text(json.dumps(index))
         ac_repo("commit", "-q", "-am", "replace the ac")
         with patch.object(ex.review, "run_review") as run_review, pytest.raises(SystemExit) as exc:
             executor._review_phase()   # src.txt는 아직 old라 새 AC가 실패한다
         assert exc.value.code == 2 and not run_review.called
-        assert (tmp_project / AC_SCRIPT).read_text() == "grep -q new src.txt\n"   # 새 AC는 되돌리지 않는다
+        assert (tmp_project / AC_SCRIPT).read_text() == "grep -q new src.txt\n"
 
         (tmp_project / "src.txt").write_text("new\n")
         ac_repo("commit", "-q", "-am", "fix to the new ac")
@@ -1556,17 +1619,15 @@ class TestFixedAcAfterReviewFix:
             executor._review_phase()
         run_ac.assert_not_called()
 
-    def test_fixed_ac_that_cannot_be_restored_blocks_the_phase(self, executor, phase_dir):
-        index = json.loads((phase_dir / "index.json").read_text())
-        index["ac_base"] = "start"
-        index["steps"][2].update(status="completed", **{k: AC_STEP[k] for k in ("ac", "ac_files")})
-        (phase_dir / "index.json").write_text(json.dumps(index))
-        executor._run_git = _git(diff_code=1, checkout_code=1)
-        with _ac_run() as run, pytest.raises(SystemExit) as exc, \
-             patch.object(executor, "_run_claude", return_value=subprocess.CompletedProcess("c", 0, "{}", "")):
+    def test_session_edit_that_cannot_be_put_back_blocks_the_phase(self, executor, ac_repo, tmp_project):
+        executor._run_claude = _fix_session(tmp_project, **{AC_SCRIPT: "exit 0\n"})
+        real_git = executor._run_git
+        executor._run_git = lambda *args: (subprocess.CompletedProcess(args, 1, "", "locked") if args[0] == "checkout"
+                                           else real_git(*args))
+        with patch.object(executor, "_run_ac") as run_ac, pytest.raises(SystemExit) as exc:
             executor._fix_review_findings(_merged(blocking=1))
-        assert exc.value.code == 2 and not run.called
-        assert "되돌리지 못했다" in json.loads((phase_dir / "index.json").read_text())["blocked_reason"]
+        assert exc.value.code == 2 and not run_ac.called
+        assert "되돌리지 못했다" in _blocked_reason(executor)
 
 
 class TestRunningMarker:

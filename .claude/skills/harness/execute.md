@@ -29,8 +29,9 @@ execute.py가 자동으로 처리하는 것:
   - 리뷰어는 리뷰 대상이 아니라 기준 커밋(base)의 REVIEW.md로 판정한다(G절).
   - 첫 리뷰: 변경이 작고(`review.single_reviewer_max_lines`, 기본 100줄) 민감 경로(`review.full_review_paths`)가 아니면 리뷰어 1명, 아니면 Claude+Codex 교차.
   - P0/P1이 있으면 worker가 수정(`fix(...)` 커밋)하고 **검증 리뷰**를 한다. 이전 차단 지적과 그 뒤의 수정 diff만 보고, 지적했던 리뷰어만 다시 돈다. 최대 2번이다.
-  - 수정 세션의 커밋도 step과 같은 기준을 지난다: 커밋하기 전에 `ac_files`가 바뀌었으면 `ac_base`로 되돌리고, 모든 step의 `ac`를 다시 돌린다. 실패하면 phase를 blocked로 둔다(수정은 커밋해 둔다). 이유: 리뷰어는 읽기 전용이라 AC를 돌리지 못한다. 이 확인이 없으면 수정이 AC를 느슨하게 고치거나 깨뜨린 채 검증 리뷰만 통과해 `--watch`가 합친다.
-  - 그래도 남으면 phase를 blocked로 두고 종료한다(exit 2). 재실행하면 전체를 다시 보지 않고 남은 지적만 검증한다. 재실행은 고정 AC부터 다시 본다(막힌 사이에 사람이 고친 것도 같은 기준을 지난다).
+  - 수정 세션의 커밋도 step과 같은 기준을 지난다: 세션이 고정 AC 경로(모든 step의 `ac_files`와 `harness.config.json`의 `fixed_ac_paths`)에서 바꾼 것을 커밋 전에 되돌리고, 그 뒤에 모든 step의 `ac`를 다시 돌린다. AC가 실패하거나 세션이 그 경로에 새 파일을 만들었으면 phase를 blocked로 둔다(수정은 커밋해 두고 새 파일은 커밋에서 뺀다). 이유: 리뷰어는 읽기 전용이라 AC를 돌리지 못한다. 이 확인이 없으면 수정이 AC를 느슨하게 고치거나 깨뜨린 채 검증 리뷰만 통과해 `--watch`가 합친다.
+  - 되돌리는 것은 그 세션이 바꾼 것뿐이다. 세션을 돌리기 전에 고정 AC 경로에 커밋되지 않은 변경이 있으면 세션을 돌리지 않고 멈춘다(사람이 고치던 것과 섞이면 가릴 수 없다).
+  - 그래도 남으면 phase를 blocked로 두고 종료한다(exit 2). 재실행하면 전체를 다시 보지 않고 남은 지적만 검증한다. 재실행은 고정 AC부터 다시 본다(막힌 사이에 사람이 고친 것도 같은 기준을 지난다). 이때는 아무것도 되돌리지 않는다: 고정 AC 경로에 커밋되지 않은 변경이 있으면 그대로 둔 채 멈춰서 알린다.
   - 통과한 커밋은 `.git/harness-review/passed`에 남아 pre-push가 다시 리뷰하지 않는다(worktree들이 함께 쓴다).
 - **진행 기록** — completed, blocked, error로 끝날 때마다 `docs/PROGRESS.md`에 결과를 append하고 커밋한다.
 - execute.py의 push는 pre-push 리뷰를 건너뛴다(`HARNESS_SKIP_GIT_REVIEW=1`). 위 리뷰 게이트가 같은 일을 하기 때문이다.
@@ -39,5 +40,5 @@ execute.py가 자동으로 처리하는 것:
 
 - **step error**: `phases/{task-name}/index.json`에서 해당 step의 `status`를 `"pending"`으로 바꾸고 `error_message`를 삭제한 뒤 재실행한다.
 - **step blocked**: `blocked_reason`의 사유를 해결한 뒤, `status`를 `"pending"`으로 바꾸고 `blocked_reason`을 삭제한 뒤 재실행한다.
-- **리뷰 수정 뒤 고정 AC 실패로 blocked**: 수정이 틀렸으면 그 브랜치에서 고쳐 커밋하고 재실행한다. AC가 틀렸으면(지적이 AC 자체를 고치라는 것) 오케스트레이터가 AC를 고쳐 커밋하고 `index.json`의 `ac_base`를 지운 뒤 재실행한다. worker나 수정 세션이 고친 AC는 받아들이지 않는다.
+- **리뷰 수정 뒤 고정 AC 때문에 blocked**: 수정이 틀렸으면 그 브랜치에서 고쳐 커밋하고 재실행한다. AC가 틀렸으면(지적이 AC 자체를 고치라는 것) 오케스트레이터가 AC를 고쳐 커밋한 뒤 재실행한다. worker나 수정 세션이 고친 AC는 받아들이지 않는다. 고정 AC를 바꾼 phase는 `--watch`가 합치지 않으니, 끝나면 바뀐 AC를 확인하고 직접 merge한다.
 - **리뷰 blocked** (task 레벨 `blocked_reason`이 `review:`로 시작): `review.json`의 P0/P1을 직접 고치거나, 고치지 않기로 정했으면 그 사유를 사람이 기록한 뒤 재실행한다. 재실행은 남은 지적만 검증한다.

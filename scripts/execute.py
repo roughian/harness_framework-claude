@@ -516,52 +516,59 @@ class StepExecutor:
     def _uncommitted_ac_files(self, step: dict, base: str) -> list:
         return [f for f in step.get("ac_files") or [] if self._run_git("cat-file", "-e", f"{base}:{f}").returncode != 0]
 
-    def _revert_ac_edits(self, step: dict, base: str) -> Optional[bool]:
-        """고정 AC 파일이 기준 커밋과 다르면 되돌린다. 그대로였으면 None, 되돌렸으면 True, 되돌리지 못했으면 False."""
+    def _restore_ac_files(self, step: dict, base: str) -> Optional[str]:
+        """worker가 AC 파일을 고쳤으면 기준 커밋으로 되돌리고 에러를 돌려준다."""
         files = step.get("ac_files") or []
         if not files or self._run_git("diff", "--quiet", base, "--", *files).returncode == 0:
             return None
-        return self._run_git("checkout", base, "--", *files).returncode == 0
+        if self._run_git("checkout", base, "--", *files).returncode != 0:
+            return f"고정 AC 파일이 바뀌었는데 되돌리지 못했다: {', '.join(files)}. 사람이 확인해야 한다."
+        return f"고정 AC 파일을 고쳤다(되돌림): {', '.join(files)}. AC 파일은 그대로 두고 구현을 고쳐라."
 
-    def _restore_ac_files(self, step: dict, base: str) -> Optional[str]:
-        """worker가 AC 파일을 고쳤으면 기준 커밋으로 되돌리고 에러를 돌려준다."""
-        is_reverted = self._revert_ac_edits(step, base)
-        if is_reverted is None:
-            return None
-        files = ", ".join(step["ac_files"])
-        if not is_reverted:
-            return f"고정 AC 파일이 바뀌었는데 되돌리지 못했다: {files}. 사람이 확인해야 한다."
-        return f"고정 AC 파일을 고쳤다(되돌림): {files}. AC 파일은 그대로 두고 구현을 고쳐라."
+    # step이 끝난 뒤에 코드를 바꾸는 길(리뷰 수정 세션, 막힌 뒤 사람이 한 수정)도 step과 같은 기준을 지난다: 고정 AC는
+    # 그대로이고 AC 커맨드가 통과한다. step의 커밋만 이 기준을 지나면, 그 뒤의 수정이 AC를 느슨하게 고치거나 깨뜨린 채
+    # 검증 리뷰만 통과해 완료가 된다(리뷰어는 읽기 전용이라 AC를 돌려 보지 못한다).
 
-    def _fixed_ac_error(self) -> Optional[str]:
-        """step이 끝난 뒤의 변경(리뷰 수정 세션, 막힌 뒤 사람이 한 수정)을 step과 같은 기준으로 다시 본다: 고정 AC 파일은
-        기준 커밋 그대로이고(바뀌었으면 되돌린다) AC 커맨드가 통과한다. 통과하면 None, 아니면 사람이 읽을 이유.
-        step의 커밋만 이 기준을 지나면, 그 뒤의 수정이 AC를 느슨하게 고치거나 깨뜨린 채 리뷰만 통과해 완료가 된다
-        (리뷰어는 읽기 전용이라 AC를 돌려 보지 못한다)."""
-        steps = [s for s in self._read_json(self._index_file)["steps"] if s.get("ac") or s.get("ac_files")]
-        if not steps:
-            return None
-        # 기준이 지워져 있으면(오케스트레이터가 AC를 고쳐 커밋한 뒤 지운다) 지금 커밋이 새 기준이다. 없다고 건너뛰지 않는다.
-        base = self._ac_base()
-        reverted, failed = [], []
-        for step in steps:
-            files = ", ".join(step.get("ac_files") or [])
-            is_reverted = self._revert_ac_edits(step, base)
-            if is_reverted is False:
-                return f"바뀐 고정 AC 파일을 기준 커밋({base[:7]})으로 되돌리지 못했다: {files}. 사람이 확인한다"
-            if is_reverted:
-                reverted.append(files)
+    def _fixed_ac_paths(self) -> list:
+        """이 phase의 고정 AC 경로: 모든 step의 ac_files와, 목록에 없는 인수 테스트가 있는 설정의 fixed_ac_paths."""
+        steps = self._read_json(self._index_file)["steps"]
+        listed = [f for s in steps for f in s.get("ac_files") or []]
+        return list(dict.fromkeys(listed + cfg.fixed_ac_paths(self._config)))
+
+    def _uncommitted_in(self, paths: list) -> list:
+        """paths 아래의 커밋되지 않은 변경을 (상태 두 글자, 경로) 목록으로. 고친 파일, 지운 파일, 새 파일이 모두 들어간다."""
+        if not paths:
+            return []
+        # --no-renames: 이름을 바꾼 것은 지움과 새 파일로 따로 낸다(한 줄에 경로가 둘 오지 않는다). -z: 경로를 꾸미지 않는다.
+        out = self._run_git("status", "--porcelain", "--untracked-files=all", "--no-renames", "-z", "--", *paths).stdout
+        return [(entry[:2], entry[3:]) for entry in out.split("\0") if entry]
+
+    def _failed_acs(self) -> list:
+        """모든 step의 AC 커맨드를 다시 돌려, 실패한 것을 'step 번호 이름(커맨드)'로 돌려준다.
+        고정 AC를 모두 되돌린 뒤에 부른다. 한 step의 AC가 다른 step의 고정 파일을 읽을 수 있어서, 되돌리기와 실행을
+        step마다 번갈아 하면 아직 되돌리지 않은 파일로 통과한 AC가 최종 상태에서는 실패한다."""
+        failed = []
+        for step in self._read_json(self._index_file)["steps"]:
             error = self._run_ac(step)
             if error:
                 print(f"  ✗ Step {step['step']}: {step['name']} — {error}")
                 failed.append(f"step {step['step']} {step['name']}({step['ac']})")
-        if reverted:
-            print(f"  ! 고정 AC 파일이 바뀌어 기준 커밋으로 되돌렸다: {', '.join(reverted)}")
-        if not failed:
-            return None
-        hint = (f". 바뀐 AC 파일은 되돌렸다({', '.join(reverted)}). AC 자체를 고쳐야 하면 오케스트레이터가 고쳐 커밋하고 "
-                "index.json의 ac_base를 지운 뒤 다시 실행한다") if reverted else ""
-        return f"고정 AC 실패: {', '.join(failed)}{hint}"
+        return failed
+
+    def _undo_session_edits(self, paths: list) -> tuple:
+        """방금 돈 수정 세션이 고정 AC 경로에서 바꾼 것을 되돌린다. (되돌린 파일, 되돌릴 수 없는 새 파일, 에러)를 돌려준다.
+        세션 전에는 이 경로에 커밋되지 않은 변경이 없었으므로(_fix_review_findings가 확인한다) 지금 보이는 변경은 모두
+        세션이 만든 것이다. 새 파일은 지우지 않는다: 커밋에서 빼고 사람에게 알린다."""
+        touched = self._uncommitted_in(paths)
+        added = [path for state, path in touched if state == "??" or "A" in state]
+        edited = [path for _, path in touched if path not in added]
+        if added:
+            self._run_git("reset", "-q", "--", *added)  # 세션이 스테이징했으면 풀어 둔다(파일은 그대로)
+        if edited and self._run_git("checkout", "HEAD", "--", *edited).returncode != 0:
+            return [], added, f"수정 세션이 고친 고정 AC를 되돌리지 못했다: {', '.join(edited)}. 사람이 확인한다"
+        if edited:
+            print(f"  ! 수정 세션이 고친 고정 AC를 되돌렸다: {', '.join(edited)}")
+        return edited, added, None
 
     def _verify_ac(self, step: dict, base: str) -> Optional[str]:
         """고정 AC를 직접 확인한다. 통과하면 None, 아니면 다음 시도에 넘길 에러."""
@@ -792,30 +799,44 @@ class StepExecutor:
         print(review.format_summary(result))
         return result, self._review_cost(result)
 
-    def _fix_prompt(self, result: dict) -> str:
-        """수정 세션에 줄 프롬프트. 고정 AC 파일은 step 때처럼 고치지 말라고 알린다."""
+    def _fix_prompt(self, result: dict, fixed: list) -> str:
+        """수정 세션에 줄 프롬프트. 고정 AC 경로는 step 때처럼 건드리지 말라고 알린다."""
         prompt = review.build_fix_prompt(result, self._project)
-        files = dict.fromkeys(f for s in self._read_json(self._index_file)["steps"] for f in s.get("ac_files") or [])
-        if not files:
+        if not fixed:
             return prompt
-        return (prompt + "\n## 고정 AC\n\n오케스트레이터가 미리 쓴 인수 테스트다. 고치지 마라. execute.py가 수정 뒤 이 파일을 "
-                "기준 커밋으로 되돌리고 AC를 직접 다시 돌린다. 지적이 이 파일을 고치라는 것이어도 고치지 말고 남겨 둬라"
-                "(사람이 정한다).\n" + "".join(f"- {f}\n" for f in files))
+        return (prompt + "\n## 고정 AC\n\n오케스트레이터가 쓴 인수 테스트다. 아래 경로의 파일을 고치거나 그 아래에 새 파일을 만들지 마라. "
+                "execute.py가 수정 뒤 이 경로의 변경을 되돌리고 AC를 직접 다시 돌린다. 재현 테스트는 다른 테스트 폴더에 둔다. "
+                "지적이 이 파일을 고치라는 것이어도 고치지 말고 남겨 둬라(사람이 정한다).\n" + "".join(f"- {f}\n" for f in fixed))
 
     def _fix_review_findings(self, result: dict):
-        prompt = self._fix_prompt(result)
+        fixed = self._fixed_ac_paths()
+        # 되돌리는 것은 이 세션이 바꾼 것뿐이어야 한다. 세션 전에 이미 있던 변경(사람이 고치던 AC)과 섞이면 가릴 수 없다.
+        dirty = [path for _, path in self._uncommitted_in(fixed)]
+        if dirty:
+            self._block_phase(f"review: 고정 AC 경로에 커밋되지 않은 변경이 있어 수정 세션을 돌리지 않았다({', '.join(dirty)}). "
+                              "파일은 그대로 두었다. 커밋하거나 되돌린 뒤 다시 실행한다")
+        prompt = self._fix_prompt(result, fixed)
         with progress_indicator("리뷰 지적 수정"):
             output = self._wait_out_limit(lambda: self._output(self._run_claude(prompt)))
         if is_usage_limited(output):
             self._block_phase("review: 수정 세션이 사용량 한도로 limit_wait 안에 돌지 못했다. 한도가 풀린 뒤 다시 실행")
-        # 커밋하기 전에 본다. 수정 세션이 고친 AC 파일이 커밋에 실리면 안 된다.
-        ac_error = self._fixed_ac_error()
-        self._run_git("add", "-A")
+        # 커밋하기 전에 되돌린다. 수정 세션이 고친 고정 AC가 커밋에 실리면 안 된다.
+        reverted, added, error = self._undo_session_edits(fixed)
+        if not error and added:
+            error = (f"수정 세션이 고정 AC 경로에 새 파일을 만들었다: {', '.join(added)}. 커밋하지 않고 그대로 두었다. "
+                     "필요 없으면 지우고, 인수 테스트로 둘 것이면 오케스트레이터가 확인해 커밋한 뒤 다시 실행한다")
+        if not error:
+            failed = self._failed_acs()
+            if failed:
+                hint = (f". 수정 세션이 고친 고정 AC는 되돌렸다({', '.join(reverted)}). AC 자체를 고쳐야 하면 "
+                        "오케스트레이터가 고쳐 커밋한 뒤 다시 실행한다") if reverted else ""
+                error = f"고정 AC 실패: {', '.join(failed)}{hint}"
+        self._run_git("add", "-A", "--", ".", *(f":(exclude){path}" for path in added))
         if self._run_git("diff", "--cached", "--quiet").returncode != 0:
             self._run_git("commit", "-m", self.FIX_MSG.format(phase=self._phase_name))
-        if ac_error:
+        if error:
             # 수정은 커밋해 둔다. 작업 폴더에 남기면 다시 실행할 때의 리뷰와 완료 커밋에 섞인다.
-            self._block_phase(f"review: 리뷰 수정 뒤 {ac_error}")
+            self._block_phase(f"review: 리뷰 수정 뒤 {error}")
 
     def _block_phase(self, reason: str):
         index = self._read_json(self._index_file)
@@ -852,6 +873,18 @@ class StepExecutor:
         self._write_json(self._index_file, index)
         return cost
 
+    def _check_fixed_ac_on_rerun(self):
+        """막힌 phase를 다시 실행할 때 리뷰 전에 고정 AC를 본다. 막힌 사이에 사람이 고친 것도 수정 세션의 커밋과 같은 기준을
+        지나고, AC 때문에 막혔던 phase가 그대로 다시 실행돼 검증 리뷰만 통과하고 완료되는 길도 여기서 막힌다.
+        여기서는 아무것도 되돌리지 않는다. 지금 작업 폴더에 있는 변경은 사람이 한 것이라, 되돌리면 그 작업이 사라진다."""
+        dirty = [path for _, path in self._uncommitted_in(self._fixed_ac_paths())]
+        if dirty:
+            self._block_phase(f"review: 다시 실행했지만 고정 AC 경로에 커밋되지 않은 변경이 있다({', '.join(dirty)}). "
+                              "파일은 그대로 두었다. AC를 고친 것이면 커밋하고, 아니면 되돌린 뒤 다시 실행한다")
+        failed = self._failed_acs()
+        if failed:
+            self._block_phase(f"review: 다시 실행했지만 고정 AC 실패: {', '.join(failed)}")
+
     def _review_phase(self) -> dict:
         """P0/P1이 있으면 수정 세션 후 수정분만 검증 리뷰한다. 남으면 phase를 blocked로 두고 종료한다."""
         out = self._phase_dir / "review.json"
@@ -864,11 +897,7 @@ class StepExecutor:
         is_resumed = previous is not None or "blocked_reason" in index
         cost = index.get(self.REVIEW_COST_KEY, 0) if is_resumed else 0
         if is_resumed:
-            # 막힌 사이에 사람이 고친 것도 수정 세션의 커밋과 같은 기준을 지난다. AC 때문에 막혔던 phase가
-            # 그대로 다시 실행돼 검증 리뷰만 통과하고 완료되는 길도 여기서 막힌다.
-            ac_error = self._fixed_ac_error()
-            if ac_error:
-                self._block_phase(f"review: 다시 실행했지만 {ac_error}")
+            self._check_fixed_ac_on_rerun()
         result, spent = self._run_review(out, previous=previous)
         cost = self._save_review_cost(cost + spent)
         while result and result["blocking"] and rounds < self.MAX_REVIEW_FIX_ROUNDS:
