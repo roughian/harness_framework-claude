@@ -29,7 +29,6 @@ Exit code: --watch 없이 — 0 정상 / 1 띄우지 못한 phase나 끝내지 �
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -64,8 +63,6 @@ WORKTREE_INCLUDE = ".worktreeinclude"
 # OSError: 실행 파일이 없다, 로컬 파일을 복사하지 못했다, execute.py를 띄우지 못했다 / ValueError: phase index나 herdr 응답을 읽을 수 없다.
 # 이 밖의 예외는 프로그램 오류라 잡지 않는다.
 LAUNCH_ERRORS = (RuntimeError, OSError, subprocess.SubprocessError, ValueError)
-# 커밋 해시 전체(SHA-1은 40자리, SHA-256 저장소는 64자리). 브랜치·태그 이름과 달리 나중에 다른 커밋을 가리키지 않는다.
-COMMIT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
 def _clock() -> float:
@@ -219,7 +216,7 @@ def reviewed_from(root: Path, result: dict, head: str) -> str:
     기준은 결과에 남은 커밋(base_commit)으로 읽는다. 그것을 남기기 전의 결과는 base가 커밋 해시일 때만 쓴다.
     브랜치 이름으로 남은 base는 그 뒤에 움직였을 수 있어, 그때 어디서부터 봤는지 말해 주지 못한다."""
     base = result.get("base_commit") or result.get("base")
-    if not isinstance(base, str) or not COMMIT_ID.fullmatch(base):
+    if not isinstance(base, str) or not review.FULL_SHA.fullmatch(base):
         return ""
     return _git_out(root, "merge-base", base, head)
 
