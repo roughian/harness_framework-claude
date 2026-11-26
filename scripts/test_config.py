@@ -159,6 +159,22 @@ class TestWorkerEscalation:
         role = cfg.worker_role(self._config(), 1, effort="max")
         assert (role["model"], role["effort"]) == ("claude-opus-5-5", "high")
 
+    def test_rung_that_names_the_workers_own_model_is_judged_by_its_effort(self):
+        # 칸마다 모델 이름을 다시 적은 사다리. 이름이 적혀 있다는 것만으로 올리는 칸으로 보면,
+        # max로 시작한 step의 재시도가 xhigh로 내려간다(교차 리뷰 지적).
+        config = {"roles": {"worker": {"cli": "claude", "model": "m", "effort": "high",
+                                       "escalation": [{"model": "m", "effort": "xhigh"}, {"model": "m", "effort": "max"}]}}}
+        efforts = lambda start: [cfg.worker_role(config, level, effort=start)["effort"] for level in (0, 1, 2)]
+        assert efforts("max") == ["max", "max", "max"]
+        assert efforts("xhigh") == ["xhigh", "max", "max"]
+        assert efforts(None) == ["high", "xhigh", "max"]
+
+    def test_rung_that_only_repeats_the_workers_model_is_not_a_step(self):
+        # 모델도 effort도 바꾸지 않는 칸에서 재시도 한 번을 첫 시도와 똑같이 쓰지 않는다.
+        config = {"roles": {"worker": {"cli": "claude", "model": "m", "effort": "high",
+                                       "escalation": [{"model": "m"}, {"effort": "max"}]}}}
+        assert cfg.worker_role(config, 1)["effort"] == "max"
+
     def test_no_ladder_keeps_the_base_role(self):
         config = {"roles": {"worker": {"cli": "claude", "model": "m", "effort": "high"}}}
         assert cfg.worker_role(config, 2)["effort"] == "high"
@@ -169,6 +185,9 @@ class TestWorkerEscalation:
         [{"effort": "ultra"}],         # 없는 단계
         [{"timeout": 10}],             # model·effort만 바꿀 수 있다
         ["xhigh"],
+        [{"effort": ""}],              # 빈 값은 올릴 곳이 아니다(effort가 CLI 기본값으로 내려간다)
+        [{"model": "", "effort": "max"}],   # 빈 모델 이름은 모델을 CLI 기본값으로 바꾼다
+        [{"model": None}],
     ])
     def test_invalid_ladder_raises(self, tmp_path, valid_config, ladder):
         valid_config["roles"]["worker"]["escalation"] = ladder

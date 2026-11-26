@@ -62,6 +62,9 @@ def _check_escalation(ladder) -> None:
     for number, step in enumerate(ladder, 1):
         if not isinstance(step, dict) or not step or set(step) - set(ESCALATION_KEYS):
             raise ConfigError(f"{label}[{number}]: {ESCALATION_KEYS} 중 하나 이상만 적는다 — {step!r}")
+        # 칸에는 올릴 곳을 적는다. 빈 값을 받으면 그 칸에서 모델·effort가 CLI 기본값으로 바뀌어, 올리는 칸인지 견줄 수 없다.
+        if any(not isinstance(value, str) or not value for value in step.values()):
+            raise ConfigError(f"{label}[{number}]: 빈 값은 쓸 수 없다(바꾸지 않을 것은 적지 않는다) — {step!r}")
         _check_effort(f"{label}[{number}]", step.get("effort"))
 
 
@@ -123,13 +126,18 @@ def auto_merge_max_risk(config: dict) -> str:
 
 
 def _raises(base: dict, rung: dict) -> bool:
-    """사다리의 이 칸이 base보다 실제로 올리는 칸인가: 모델을 바꾸거나 effort가 더 높다.
-    어느 쪽이든 effort 단계를 알 수 없으면(빈 값) 올리는 칸으로 본다."""
-    if rung.get("model"):
+    """사다리의 이 칸이 base보다 실제로 올리는 칸인가: 모델을 다른 것으로 바꾸거나 effort가 더 높다.
+    base와 같은 모델 이름을 다시 적은 것은 바꾼 것이 아니다. 이름이 적혀 있다는 것만으로 올리는 칸으로 보면
+    effort가 base보다 낮은 칸으로 내려간다. effort를 적지 않은 칸은 effort를 올리지 않는다.
+    effort 단계를 견줄 수 없으면(base의 빈 값은 CLI 기본값) effort를 적은 칸은 올리는 칸으로 본다."""
+    if rung.get("model") and rung["model"] != base.get("model"):
         return True
-    if base.get("effort") not in EFFORT_LEVELS or rung.get("effort") not in EFFORT_LEVELS:
+    effort = rung.get("effort")
+    if not effort:
+        return False
+    if effort not in EFFORT_LEVELS or base.get("effort") not in EFFORT_LEVELS:
         return True
-    return EFFORT_LEVELS.index(rung["effort"]) > EFFORT_LEVELS.index(base["effort"])
+    return EFFORT_LEVELS.index(effort) > EFFORT_LEVELS.index(base["effort"])
 
 
 def worker_role(config: dict, level: int = 0, effort: Optional[str] = None) -> dict:

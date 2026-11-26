@@ -932,17 +932,24 @@ class TestEscalation:
         cmd = call.args[0]
         return cmd[cmd.index("--effort") + 1]
 
-    def _efforts(self, executor, claude_results):
+    def _efforts(self, executor, claude_results, worker=None, step=None):
         """AC가 계속 실패하는 step을 끝까지 돌리고, 시도마다 worker가 받은 effort를 돌려준다."""
-        executor._config["roles"]["worker"] = dict(self.LADDER)
+        executor._config["roles"]["worker"] = dict(worker or self.LADDER)
         executor._run_git = _git()
         with patch("subprocess.run", side_effect=claude_results) as run, _ac_run(1, "FAILED test_ui"), \
              patch.object(executor, "_record_progress"), pytest.raises(SystemExit):
-            executor._execute_single_step(AC_STEP)
+            executor._execute_single_step(step or AC_STEP)
         return [self._effort(call) for call in run.call_args_list]
 
     def test_failed_attempts_climb_the_ladder(self, executor):
         assert self._efforts(executor, [self.OK] * 3) == ["high", "xhigh", "max"]
+
+    def test_step_that_starts_at_max_is_never_retried_below_it(self, executor):
+        # 사다리 칸에 worker와 같은 모델 이름이 적혀 있어도 그 칸은 effort로 견준다. 이름만 보고 올리는 칸으로 치면
+        # max로 시작한 step이 실패했을 때 xhigh로 내려가 다시 돈다(교차 리뷰 지적).
+        worker = {**self.LADDER, "escalation": [{"model": "m", "effort": "xhigh"}, {"model": "m", "effort": "max"}]}
+        efforts = self._efforts(executor, [self.OK] * 3, worker=worker, step={**AC_STEP, "effort": "max"})
+        assert efforts == ["max", "max", "max"]
 
     def test_timed_out_attempt_stays_on_its_level(self, executor):
         # 시간이 모자랐던 시도를 더 오래 생각하는 단계로 올리면 또 시간 초과로 끝난다.

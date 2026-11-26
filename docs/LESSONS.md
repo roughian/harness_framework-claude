@@ -40,3 +40,4 @@
 - [2026-11-24] 진행 중인 상태를 되돌리는 명령(`git merge --abort` 등)은 이번 호출이 그 상태를 만들었고 되돌려도 잃는 것이 없을 때만 쓴다. 먼저 상태를 확인하고, 될 수 있으면 작업 폴더를 건드리지 않는 방법(`git merge-tree`)으로 미리 알아본다. 원인: 자동 merge가 실패하자 사람이 충돌을 풀던 merge까지 취소했다 (출처: review) [키: merge, abort, run_phases]
 - [2026-11-24] 되풀이의 끝은 '할 일이 없다'를 직접 확인하고 정하며, 성공 코드는 실패 상태가 하나도 없음을 확인한 뒤에만 낸다. 원인: --watch가 '돌고 있는 것이 없다'만 보고 끝나 자리가 비었는데도 다음 phase를 띄우지 않았고, 이 폴더에서 blocked·error로 끝난 phase를 빼고 세어 exit 0을 냈다 (출처: review) [키: watch, run_phases, exit]
 - [2026-11-24] 백그라운드로 돌며 진행을 알리는 스크립트는 출력을 줄 단위로 내보낸다(`sys.stdout.reconfigure(line_buffering=True)`). 원인: 출력이 파일로 가면 파이썬이 블록 단위로 모아 써서, 실제 AI로 돌린 --watch가 끝날 때까지 '시작:' 줄조차 로그에 나오지 않았다 (출처: session) [키: run_phases, watch, stdout, print]
+- [2026-11-26] 설정값이 무엇을 바꾸는지는 값이 적혀 있는지가 아니라 지금 값과 다른지로 판정한다. 원인: 재시도 사다리 칸에 worker와 같은 모델 이름이 있으면 올리는 칸으로 보아, `max`로 시작한 step의 재시도가 `xhigh`로 내려갔다 (출처: review) [키: escalation, worker_role, _raises, scripts/config.py]
