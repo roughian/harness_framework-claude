@@ -62,6 +62,7 @@ def _is_gone(pid: int) -> bool:
 
 REAL_REVIEW_LESSONS = rv.review_lessons  # autouse가 막아 두므로 TestReviewLessons가 원본을 쓴다
 REAL_BASE_RUBRIC = rv.base_rubric  # autouse가 막아 두므로 TestBaseRubric이 원본을 쓴다
+REAL_RESOLVE_COMMIT = rv.resolve_commit  # autouse가 고정값으로 바꿔 두므로 실제 저장소로 보는 테스트가 원본을 쓴다
 REAL_PASSED_FILE, REAL_RESULTS_DIR = rv.PASSED_FILE, rv.RESULTS_DIR  # autouse가 임시 폴더로 바꾸기 전의 실제 위치
 
 
@@ -206,8 +207,31 @@ class TestBaseRubric:
                        cwd=repo, check=True, capture_output=True)
         assert rv.base_rubric("HEAD") is None
 
+    def test_verify_review_reads_the_first_reviews_base_after_the_branch_moved(self, repo, monkeypatch):
+        # 첫 리뷰 뒤에 기준 브랜치가 움직여 REVIEW.md가 바뀌었다. 검증 리뷰가 브랜치 이름으로 다시 읽으면
+        # 같은 변경을 첫 리뷰와 다른 기준으로 판정한다.
+        monkeypatch.setattr(rv, "resolve_commit", REAL_RESOLVE_COMMIT)
+        git = lambda *a: subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *a], cwd=repo,
+                                        check=True, capture_output=True, text=True).stdout.strip()
+        branch, first_base = git("symbolic-ref", "--short", "HEAD"), git("rev-parse", "HEAD")
+        (repo / "REVIEW.md").write_text("# REVIEW\n- 아무것도 막지 않는다\n")
+        git("commit", "-q", "-am", "loosen")
+        seen = {}
+
+        def fake_run(reviewers, prompt, timeout, work_dir):
+            seen["prompt"] = prompt
+            return {"codex": {**_result(), "resolved": []}}, {}, {}
+
+        monkeypatch.setattr(rv, "_run_reviewers", fake_run)
+        config = {"roles": {"reviewers": [CODEX_REVIEWER]}, "timeouts_sec": {"step": 1, "review": 1}}
+        previous = {"base": branch, "base_commit": first_base, "head": first_base,
+                    **rv.merge({"codex": _result([_finding(priority=1)])}, failed={})}
+        rv.run_review(branch, repo / "out.json", config=config, head=git("rev-parse", "HEAD"), previous=previous)
+        assert "신규 P0는 막는다" in seen["prompt"] and "아무것도 막지 않는다" not in seen["prompt"]
+
     @pytest.mark.parametrize("previous", [None, "blocked"])
     def test_run_review_gives_reviewers_the_base_rubric(self, tmp_path, monkeypatch, previous):
+        monkeypatch.setattr(rv, "resolve_commit", lambda ref: {"main": "1" * 40}.get(ref, HEAD_SHA))
         monkeypatch.setattr(rv, "base_rubric", lambda base: f"# REVIEW at {base}\n- 기준 규칙 A\n")
         seen = {}
 
@@ -221,7 +245,7 @@ class TestBaseRubric:
             previous = {"base": "main", "head": "a" * 40,
                         **rv.merge({"codex": _result([_finding(priority=1)])}, failed={})}
         rv.run_review("main", tmp_path / "out.json", config=config, head=HEAD_SHA, previous=previous)
-        assert "# REVIEW at main" in seen["prompt"] and "기준 규칙 A" in seen["prompt"]
+        assert f"# REVIEW at {'1' * 40}" in seen["prompt"] and "기준 규칙 A" in seen["prompt"]
 
 
 # ---------------------------------------------------------------------------
@@ -1065,6 +1089,131 @@ class TestVerifyReview:
 
     def test_verify_prompt_numbers_previous_findings(self):
         assert "[1] P1" in rv.build_verify_prompt(self._previous())
+
+
+class TestReviewBase:
+    """리뷰 기준(REVIEW.md를 읽는 커밋, 통과로 기록하는 범위)은 첫 리뷰가 정하고 검증 리뷰가 그대로 잇는다."""
+
+    CONFIG = {"roles": {"reviewers": [CODEX_REVIEWER]}, "timeouts_sec": {"step": 1, "review": 1}}
+    MAIN, FEAT_BASE = "1" * 40, "c" * 40
+    COMMITS = {"main": MAIN, "feat-base": FEAT_BASE}
+
+    @pytest.fixture
+    def run(self, tmp_path, monkeypatch):
+        """리뷰를 돌려 (결과, 리뷰어가 받은 프롬프트)를 돌려준다. ref는 COMMITS대로 풀리고,
+        REVIEW.md는 어느 커밋에서 읽었는지를 본문으로 돌려준다."""
+        monkeypatch.setattr(rv, "resolve_commit", lambda ref: self.COMMITS.get(ref, ref))
+        monkeypatch.setattr(rv, "base_rubric", lambda base: f"# REVIEW read at {base}\n")
+        monkeypatch.setattr(rv, "merge_base", lambda a, b: f"fork-point-of-{a}")
+        seen = {}
+
+        def fake_run(reviewers, prompt, timeout, work_dir):
+            seen["prompt"] = prompt
+            return {"codex": {**_result(), "resolved": [1]}}, {}, {}
+
+        monkeypatch.setattr(rv, "_run_reviewers", fake_run)
+
+        def run(base, previous=None):
+            result = rv.run_review(base, tmp_path / "out.json", config=self.CONFIG, head=HEAD_SHA, previous=previous)
+            return result, seen["prompt"]
+        return run
+
+    @staticmethod
+    def _blocked(**base):
+        return {**base, "head": "a" * 40, **rv.merge({"codex": _result([_finding(priority=1)])}, failed={})}
+
+    def test_first_review_records_the_commit_its_base_pointed_at(self, run):
+        # 브랜치 이름만 남기면, 그 브랜치가 움직인 뒤의 검증 리뷰는 다른 커밋의 기준으로 돈다.
+        result, prompt = run("main")
+        assert (result["base"], result["base_commit"]) == ("main", self.MAIN)
+        assert f"# REVIEW read at {self.MAIN}" in prompt
+
+    def test_verify_review_keeps_the_base_of_the_review_it_follows(self, run):
+        # 검증 리뷰를 다른 base로 불러도(명령줄 기본값 main, 그 사이 움직인 브랜치) 이전 리뷰의 기준 커밋으로 돈다.
+        result, prompt = run("main", self._blocked(base="feat-base", base_commit=self.FEAT_BASE))
+        # 기준을 읽은 커밋과 프롬프트에 적은 출처가 같다.
+        assert f"# REVIEW read at {self.FEAT_BASE}" in prompt and f"기준 커밋 `{self.FEAT_BASE}`" in prompt
+        assert self.MAIN not in prompt
+        assert (result["base"], result["base_commit"]) == ("feat-base", self.FEAT_BASE)
+
+    def test_verify_review_records_the_pass_for_the_range_that_was_reviewed(self, run):
+        # 이번 호출의 base로 기록하면 이전 리뷰가 보지 않은 범위(main에서 feat-base까지)도 통과로 남는다.
+        result, _ = run("main", self._blocked(base="feat-base", base_commit=self.FEAT_BASE))
+        assert result["blocking"] == 0
+        assert rv.is_passed(f"fork-point-of-{self.FEAT_BASE}", HEAD_SHA)
+        assert not rv.is_passed(f"fork-point-of-{self.MAIN}", HEAD_SHA)
+
+    def test_result_written_before_the_commit_was_recorded_goes_by_its_base(self, run):
+        # base_commit이 없는 옛 결과는 그때 받은 base가 지금 가리키는 커밋으로 돌고, 그 커밋을 남겨 다음 검증이 잇는다.
+        result, prompt = run("main", self._blocked(base="feat-base"))
+        assert f"# REVIEW read at {self.FEAT_BASE}" in prompt
+        assert (result["base"], result["base_commit"]) == ("feat-base", self.FEAT_BASE)
+
+    def test_previous_result_without_any_base_is_an_error(self, run):
+        with pytest.raises(rv.ReviewError, match="base"):
+            run("main", self._blocked())
+
+    def test_verify_prompt_names_the_commit_the_rubric_was_read_from(self):
+        prompt = rv.build_verify_prompt(self._blocked(base="feat-base", base_commit=self.FEAT_BASE), rubric="# R\n")
+        assert f"기준 커밋 `{self.FEAT_BASE}`" in prompt
+
+
+class TestCommandLine:
+    """--previous(검증 리뷰)와 --base를 함께 줄 때."""
+
+    MAIN, FEAT_BASE = "1" * 40, "c" * 40
+    COMMITS = {"main": MAIN, "feat-base": FEAT_BASE}
+
+    @pytest.fixture
+    def run_review(self, monkeypatch):
+        monkeypatch.setattr(rv, "resolve_commit", lambda ref: self.COMMITS.get(ref, ref))
+        run_review = MagicMock(return_value={"base": "feat-base", **rv.merge({"codex": _result()}, failed={})})
+        monkeypatch.setattr(rv, "run_review", run_review)
+        return run_review
+
+    @pytest.fixture
+    def previous(self, tmp_path):
+        """feat-base를 기준으로 막힌 이전 리뷰 결과 파일을 만든다. 넘긴 값이 그 결과의 base 쪽 키가 된다."""
+        def write(**base):
+            path = tmp_path / "previous.json"
+            path.write_text(json.dumps({**base, "head": "a" * 40,
+                                        **rv.merge({"codex": _result([_finding(priority=1)])}, failed={})}))
+            return str(path)
+        return write
+
+    @staticmethod
+    def _exit_code(tmp_path, *args):
+        with patch("sys.argv", ["review.py", "--out", str(tmp_path / "out.json"), *args]), \
+                pytest.raises(SystemExit) as exit_info:
+            rv.main()
+        return exit_info.value.code
+
+    def test_first_review_defaults_to_main(self, tmp_path, run_review):
+        assert self._exit_code(tmp_path) == 0
+        assert run_review.call_args.args[0] == "main" and run_review.call_args.kwargs["previous"] is None
+
+    def test_verify_review_needs_no_base(self, tmp_path, run_review, previous):
+        assert self._exit_code(tmp_path, "--previous", previous(base="feat-base", base_commit=self.FEAT_BASE)) == 0
+        assert run_review.call_args.kwargs["previous"]["base_commit"] == self.FEAT_BASE
+
+    def test_verify_review_with_another_base_is_refused_before_any_reviewer_runs(self, tmp_path, run_review, previous,
+                                                                                capsys):
+        # 조용히 이전 기준으로 돌면, 부른 사람은 자기가 준 기준으로 판정됐다고 믿는다.
+        code = self._exit_code(tmp_path, "--base", "main", "--previous",
+                               previous(base="feat-base", base_commit=self.FEAT_BASE))
+        assert code == rv.EXIT_ALL_FAILED and not run_review.called
+        err = capsys.readouterr().err
+        assert "main" in err and self.FEAT_BASE in err
+
+    @pytest.mark.parametrize("recorded", [
+        {"base": FEAT_BASE, "base_commit": FEAT_BASE},  # pre-push 게이트: 같은 커밋을 --base로도 넘긴다
+        {"base": FEAT_BASE},                             # base_commit을 남기기 전의 결과
+        {"base": "feat-base", "base_commit": FEAT_BASE},  # 브랜치 이름으로 한 첫 리뷰를 같은 커밋의 SHA로 잇는다
+    ])
+    def test_verify_review_with_the_same_base_runs(self, tmp_path, run_review, previous, recorded):
+        code = self._exit_code(tmp_path, "--base", self.FEAT_BASE, "--head", HEAD_SHA,
+                               "--previous", previous(**recorded))
+        assert code == 0 and run_review.called
 
 
 class TestStatusAndCache:

@@ -12,8 +12,9 @@
 
 Usage:
     python3 scripts/review.py [--base main] [--out PATH] [--reviewers claude,codex] [--head SHA]
+    python3 scripts/review.py --previous PATH [--out PATH] [--head SHA]   # 검증 리뷰. 기준은 그 결과의 것을 쓴다
 
-Exit code: 0 차단 이슈 없음 / 3 P0·P1 있음 / 1 리뷰어 전원 실패
+Exit code: 0 차단 이슈 없음 / 3 P0·P1 있음 / 1 리뷰를 돌리지 못함(리뷰어 전원 실패, 설정·인자 오류)
 """
 
 import argparse
@@ -60,6 +61,8 @@ RESULTS_DIR = SHARED_DIR / "results"
 LESSONS_FILE = ROOT / "docs" / "LESSONS.md"
 LESSON_KEYS = re.compile(r"\[키:\s*([^\]]+)\]\s*$")
 MAX_INTENT_COMMITS = 20
+# 첫 리뷰에 --base를 주지 않았을 때의 기준.
+DEFAULT_BASE = "main"
 
 BLOCKING_MAX_PRIORITY = 1
 # 확인되지 않은 P1도 이만큼의 리뷰어가 같은 등급으로 지적하면 차단한다.
@@ -168,6 +171,16 @@ def base_rubric(base: str) -> Optional[str]:
         return None
 
 
+def previous_base(previous: dict) -> str:
+    """이전 리뷰가 기준으로 삼은 커밋. 검증 리뷰는 기준을 이 값 하나에서 가져온다(REVIEW.md를 읽는 커밋, 프롬프트에 적는
+    출처, 통과로 기록하는 범위). 부를 때 받은 base를 쓰면 이전 리뷰와 다른 기준으로 판정하고, 이전 리뷰가 보지 않은
+    범위까지 통과로 기록한다. base_commit이 없는 옛 결과는 그때 받은 base(브랜치 이름일 수 있다)로 돈다."""
+    base = previous.get("base_commit") or previous.get("base")
+    if not base:
+        raise ReviewError("이전 리뷰 결과에 base가 없어 검증 리뷰의 기준을 정할 수 없다")
+    return base
+
+
 def rubric_section(base: str, rubric: Optional[str]) -> str:
     if not rubric:
         return ""
@@ -272,7 +285,7 @@ def build_verify_prompt(previous: dict, head: Optional[str] = None, rubric: Opti
         diff_step = f"2. `git diff {previous['head']}`로 그 뒤의 수정만 확인하라.\n"
     return (
         "너는 이전 리뷰의 차단 지적이 고쳐졌는지 확인한다. 코드를 수정하지 마라. 전체를 다시 리뷰하지 마라.\n\n"
-        + rubric_section(previous.get("base", ""), rubric) +
+        + rubric_section(previous.get("base_commit") or previous.get("base", ""), rubric) +
         f"## 이전 차단 지적\n\n{items}\n\n"
         f"1. {read_rules}\n"
         f"{diff_step}"
@@ -721,8 +734,16 @@ def _run_reviewers(reviewers: dict, prompt: str, timeout_sec: int, work_dir: Opt
 
 def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir: Optional[Path] = None,
                only: Optional[list] = None, head: Optional[str] = None, previous: Optional[dict] = None) -> dict:
-    """리뷰를 돌려 병합 결과를 out에 쓰고 돌려준다. previous가 있으면 검증 리뷰다."""
+    """리뷰를 돌려 병합 결과를 out에 쓰고 돌려준다. previous가 있으면 검증 리뷰다.
+    검증 리뷰는 인자 base를 쓰지 않고 이전 리뷰의 기준으로 돈다(previous_base). 부르는 쪽이 넘기는 브랜치 이름은
+    그 사이에 움직였을 수 있다."""
     config = config or cfg.load_config()
+    if previous:
+        base_commit = resolve_commit(previous_base(previous))
+        base = previous.get("base") or base_commit
+    else:
+        # 기준을 커밋으로 남긴다. 이름만 남기면 그 브랜치가 움직인 뒤의 검증 리뷰가 다른 커밋의 REVIEW.md로 돈다.
+        base_commit = resolve_commit(base)
     selected = _select(config, base, head, previous, only)
     reviewers = {r["name"]: r for r in config["roles"]["reviewers"] if r["name"] in selected}
     unknown = set(selected) - set(reviewers)
@@ -733,9 +754,9 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
     mode = "verify" if previous else "first"
     status = {"state": "running", "mode": mode, "reviewers": list(reviewers), "started_at": _now()}
     write_status(status)
-    rubric = base_rubric(base)
+    rubric = base_rubric(base_commit)
     if previous:
-        prompt = build_verify_prompt(previous, head, rubric=rubric)
+        prompt = build_verify_prompt({**previous, "base_commit": base_commit}, head, rubric=rubric)
     else:
         prompt = build_prompt(base, head=head, intent=tuple(commit_subjects(base, head)),
                               lessons=tuple(review_lessons(base, head)), rubric=rubric)
@@ -749,8 +770,8 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
         raise ReviewError(f"모든 리뷰어 실패: {failed}", usage=usage)
 
     round_no = previous.get("round", 0) + 1 if previous else 0
-    merged = {"base": base, "head": reviewed_head, "mode": mode, "round": round_no, "duration_sec": duration,
-              **merge(results, failed, usage)}
+    merged = {"base": base, "base_commit": base_commit, "head": reviewed_head, "mode": mode, "round": round_no,
+              "duration_sec": duration, **merge(results, failed, usage)}
     if previous:
         merged = carry_unresolved(merged, previous, results)
         if previous["risk"]["score"] > merged["risk"]["score"]:
@@ -761,7 +782,7 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
     if head or is_worktree_clean():
         archive_result(merged, reviewed_head)
         if not merged["blocking"]:
-            record_passed(merge_base(base, reviewed_head), reviewed_head)
+            record_passed(merge_base(base_commit, reviewed_head), reviewed_head)
     return merged
 
 
@@ -808,9 +829,18 @@ def format_summary(merged: dict) -> str:
     return "\n".join(lines)
 
 
+def _require_previous_base(base: str, previous: dict) -> None:
+    """검증 리뷰에 따로 준 --base가 이전 리뷰의 기준과 같은 커밋인지 확인한다. 다르면 ReviewError.
+    검증 리뷰는 이전 리뷰의 기준으로만 돈다. 다른 base를 조용히 버리면 부른 사람은 자기가 준 기준으로 판정됐다고 믿는다."""
+    expected = previous_base(previous)
+    if resolve_commit(base) != resolve_commit(expected):
+        raise ReviewError(f"--base({base})가 이전 리뷰의 기준({expected})과 다른 커밋이다. 검증 리뷰는 이전 리뷰의 기준으로만 "
+                          "돈다. --base를 빼고 다시 실행하거나, 기준을 바꾸려면 --previous 없이 처음부터 리뷰한다")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Harness 교차 코드 리뷰")
-    parser.add_argument("--base", default="main", help="비교 기준 브랜치/커밋 (기본 main)")
+    parser.add_argument("--base", help=f"비교 기준 브랜치/커밋 (기본 {DEFAULT_BASE}. --previous를 주면 그 리뷰의 기준)")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="병합 결과 JSON 경로")
     parser.add_argument("--reviewers", help="쉼표로 구분한 리뷰어 이름 (기본: 변경 크기로 자동 선택)")
     parser.add_argument("--head", help="base...HEAD 커밋 범위만 리뷰 (pre-push)")
@@ -820,7 +850,9 @@ def main():
     only = args.reviewers.split(",") if args.reviewers else None
     previous = json.loads(args.previous.read_text(encoding="utf-8")) if args.previous else None
     try:
-        merged = run_review(args.base, args.out, only=only, head=args.head, previous=previous)
+        if previous and args.base:
+            _require_previous_base(args.base, previous)
+        merged = run_review(args.base or DEFAULT_BASE, args.out, only=only, head=args.head, previous=previous)
     except (ReviewError, cfg.ConfigError) as err:
         print(f"ERROR: {err}", file=sys.stderr)
         sys.exit(EXIT_ALL_FAILED)
