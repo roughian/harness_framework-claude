@@ -96,7 +96,7 @@ effort 규칙:
    - 사람에게 남기는 것: 리뷰에서 막힌 phase, step 오류, merge 충돌, 위험도가 상한을 넘는 phase, 리뷰 기록 없이 끝난 phase, 끝내지 못하고 죽은 phase. 그 phase를 기다리던 phase는 시작하지 않고, 나머지는 계속 돈다. 해결한 뒤 `--watch`를 다시 실행하면 이어 간다(돌고 있는 phase와 끝난 phase를 worktree에서 읽는다).
    - 도는 동안 이 폴더에서 브랜치를 바꾸지 않고, `phases/index.json`을 커밋하지 않은 채 고쳐 두지 않는다(merge가 그 파일을 바꾼다). 다음 phase 계획을 쓰면 커밋까지 한다. 충돌은 합치기 전에 메모리에서 확인하므로, 충돌하는 phase나 사람이 하던 merge 때문에 이 폴더의 작업이 지워지는 일은 없다.
    - 위험도 high 이상으로 merge된 phase는 결과 끝에 따로 나온다. push 전에 그 phase의 `review.json`을 사용자에게 보여 준다.
-   - herdr 안이면 phase가 작업 탭 pane에서, 밖이면 백그라운드로 돈다(로그: `phases/<phase>/run.log`). `--watch`를 끊어도 띄운 phase는 계속 돈다. git이 무시하는 로컬 파일(.env 등)은 `.worktreeinclude`에 적힌 것만 새 worktree로 복사한다.
+   - herdr 안이면 phase가 작업 탭 pane에서, 밖이면 백그라운드로 돈다(로그: `phases/<phase>/run.log`). `--watch`를 끊어도 띄운 phase는 계속 돈다. git이 무시하는 로컬 파일(.env 등)은 `.worktreeinclude`에 적힌 것만 새 worktree로 복사한다. worktree에서도 무시되는 파일만 복사한다: 무시 규칙을 커밋하지 않았거나 worktree에서는 추적 중인 파일은 복사하면 그 phase의 커밋에 실리므로 건너뛰고 알린다(규칙을 커밋한 뒤 다시 띄운다).
    - `--watch` 없이 실행하면 한 번 띄우고 끝난다. merge는 직접 하고, 다시 실행하면 다음 묶음이 시작된다.
 7. 병렬 작업이 끝나면 결과를 모아 사용자에게 한 번에 보고한다. 진행 중 상태는 리캡 pane이 보여 주므로 따로 중계하지 않는다. 보고는 아래 세 제목 순서로 쓴다. 사람이 먼저 봐야 할 것을 위에 둔다.
    - **내 결정 필요** — 사용자가 답하거나 승인해야 진행되는 것(차단 리뷰, blocked phase, 선택지)
