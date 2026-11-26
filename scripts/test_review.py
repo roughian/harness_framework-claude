@@ -466,12 +466,21 @@ class TestMerge:
         assert merged["findings"][0]["agreed_by"] == ["claude", "codex"]
         assert merged["blocking"] == 1
 
-    def test_wide_and_narrow_reports_of_one_grade_still_count_as_agreement(self):
-        # 같은 문제를 한 리뷰어는 함수 범위로, 다른 리뷰어는 핵심 줄로 적었다. 글은 따로 두더라도
-        # '리뷰어 2명 이상이 같은 등급으로 지적하면 막는다'는 규칙에서는 빠지면 안 된다.
+    @pytest.mark.parametrize("wide,narrow", [
+        # 같은 문제를 한 리뷰어는 함수 범위로, 다른 리뷰어는 핵심 줄로 적었다.
+        ({"title": "race in run()", "repro": "run two at once"}, {"title": "lock missing", "repro": "run two at once"}),
+        # 서로 다른 문제다. 자리만 겹친다.
+        ({"title": "lost write under load", "repro": "write from two workers"},
+         {"title": "wrong retry count", "repro": "fail once and count the retries"}),
+    ])
+    def test_wide_and_narrow_reports_of_one_grade_still_count_as_agreement(self, wide, narrow):
+        """동의는 자리로만 판정한다. 겹치는 자리를 같은 등급으로 냈으면 두 지적의 내용이 같은 문제인지는 보지 않는다.
+        그래서 같은 문제를 범위만 다르게 적은 두 지적이 '리뷰어 2명 이상이 같은 자리를 같은 등급으로 지적하면 막는다'는
+        규칙에서 빠지지 않고, 그 대가로 서로 다른 미확인 P1 둘도 자리가 겹치면 함께 막힌다. 뒤의 것은 의도한 동작이다.
+        글만 보고는 둘을 가릴 수 없고, 사람 없이 merge하기 전의 관문은 가릴 수 없을 때 막는 쪽으로 틀려야 한다."""
         merged = rv.merge({
-            "claude": _result([_finding(file="m.py", start=100, end=160, confirmed=False, title="race in run()")]),
-            "codex": _result([_finding(file="m.py", start=130, end=133, confirmed=False, title="lock missing")]),
+            "claude": _result([_finding(file="m.py", start=100, end=160, confirmed=False, **wide)]),
+            "codex": _result([_finding(file="m.py", start=130, end=133, confirmed=False, **narrow)]),
         }, failed={})
         assert len(merged["findings"]) == 2
         assert [sorted(f["agreed_by"]) for f in merged["findings"]] == [["claude", "codex"]] * 2
