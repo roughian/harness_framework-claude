@@ -8,7 +8,8 @@
 --watch: 끝날 때까지 돈다. 띄우기 → 기다리기 → 리뷰를 통과한 phase를 merge → 다음 묶음 띄우기를 되풀이하고,
   돌고 있는 것도 새로 띄울 것도 없으면 결과(merge된 것, 사람이 정해야 하는 것, 기다리는 것)를 모아 알리고 끝난다.
   이유: 한 묶음이 끝날 때마다 누군가 merge하고 다시 실행해 주기를 기다리면, 그 사이가 통째로 빈 시간이 된다.
-  합치는 것은 리뷰 게이트를 통과한 커밋이고 위험도가 parallel.auto_merge_max_risk(기본 high) 이하인 phase뿐이다.
+  합치는 것은 리뷰 게이트를 통과한 커밋이고(그 커밋의 최신 리뷰 결과에 차단 지적이 없어야 한다)
+  위험도가 parallel.auto_merge_max_risk(기본 high) 이하인 phase뿐이다.
   합치기 전에 충돌을 메모리에서 먼저 확인하므로, 충돌하는 phase 때문에 이 폴더가 바뀌는 일은 없다.
 --watch 없이는 한 번 띄우고 끝난다. 앞선 phase를 merge한 뒤 다시 실행하면 다음 묶음이 시작된다.
 
@@ -195,9 +196,15 @@ def reviewed_tip(root: Path, name: str, target: str) -> str:
     return head if base and review.is_passed(base, head) else ""
 
 
-def tip_risk(head: str) -> tuple:
-    """(위험도 등급, 점수). 그 커밋의 리뷰 결과 보관본(.git/harness-review/results)에서 읽는다. 없으면 ("", None)."""
-    risk = (review.load_result(head) or {}).get("risk") or {}
+def tip_review(head: str) -> dict:
+    """그 커밋의 리뷰 결과 보관본(.git/harness-review/results). 없으면 빈 dict.
+    같은 커밋을 다시 리뷰하면 덮어쓰므로 그 커밋의 가장 최근 결과다."""
+    return review.load_result(head) or {}
+
+
+def risk_of(result: dict) -> tuple:
+    """(위험도 등급, 점수). 리뷰 결과에 없으면 ("", None)."""
+    risk = result.get("risk") or {}
     return risk.get("level") or "", risk.get("score")
 
 
@@ -223,13 +230,22 @@ def merge_conflicts(root: Path, target: str, branch: str) -> tuple:
 def merge_phase(root: Path, name: str, worktree: Path, target: str,
                 max_risk: str = cfg.DEFAULT_AUTO_MERGE_MAX_RISK) -> Optional[str]:
     """끝난 phase의 브랜치를 target에 merge한다. 했으면 None, 못 했으면 사람이 읽을 이유.
-    리뷰 게이트를 통과한 커밋이고 위험도가 max_risk 이하일 때만 합친다. 못 합칠 때는 이 폴더에 있던 것
-    (커밋하지 않은 변경, 사람이 하던 merge)을 건드리지 않는다."""
+    리뷰 게이트를 통과한 커밋이고, 그 커밋의 최신 리뷰 결과에 차단 지적이 없고, 위험도가 max_risk 이하일 때만 합친다.
+    못 합칠 때는 이 폴더에 있던 것(커밋하지 않은 변경, 사람이 하던 merge)을 건드리지 않는다."""
     head = reviewed_tip(root, name, target)
     if not head:
         return (f"리뷰를 통과한 기록이 없다(리뷰 없이 돌았거나, 차단 지적이 남았거나, 통과 뒤에 커밋이 더 붙었다). "
                 f"{worktree}/phases/{name}/review.json을 확인하고 사람이 정한다")
-    level, _ = tip_risk(head)
+    # 통과 기록은 한 번 남으면 그대로인데, 보관된 결과는 같은 커밋을 다시 리뷰할 때마다 바뀐다. 통과는 기록에서,
+    # 위험도는 결과에서 따로 읽으면 차단으로 끝난 최신 리뷰에서 위험도만 가져와 합치게 된다.
+    # 그래서 그 커밋의 결과 하나에서 차단 건수와 위험도를 함께 본다(결과가 없으면 아래에서 위험도를 알 수 없어 사람에게 간다).
+    result = tip_review(head)
+    left = result.get("blocking")
+    if result and left != 0:
+        count = f"{left}건" if left else "건수를 알 수 없음"
+        return (f"그 커밋의 최신 리뷰 결과가 통과가 아니다(차단 지적 {count}). 통과 기록은 그 전 리뷰가 남긴 것이다. "
+                f"{review.RESULTS_DIR / (head + '.json')}을 확인하고 사람이 정한다")
+    level, _ = risk_of(result)
     allowed = cfg.AUTO_MERGE_RISK_LEVELS[:cfg.AUTO_MERGE_RISK_LEVELS.index(max_risk) + 1]
     if level not in allowed:
         return (f"위험도 {level or '알 수 없음'}: 사람이 {worktree}/phases/{name}/review.json을 확인한 뒤 "
@@ -436,7 +452,7 @@ def watch(root: Path, limit: int, poll_sec: float = WATCH_POLL_SEC,
                 print(f"merge 못 함: {name} (이유는 끝날 때 모아 알린다)")
             else:
                 # 방금 만든 merge 커밋의 둘째 부모가 합쳐진 그 커밋이다.
-                merged.append((name, *tip_risk(_git_out(root, "rev-parse", "HEAD^2"))))
+                merged.append((name, *risk_of(tip_review(_git_out(root, "rev-parse", "HEAD^2")))))
                 print(f"merge: {name} → {target}")
         index = read_index(root)   # merge가 이 폴더의 index를 바꿨다
         states = launched_states(root, index)

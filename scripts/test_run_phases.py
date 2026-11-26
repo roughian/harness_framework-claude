@@ -696,6 +696,20 @@ class TestMergePhase:
         wt = _settle(pipeline, "a", archived=False)
         assert "위험도" in rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
 
+    @pytest.mark.parametrize("latest", [
+        {"blocking": 1, "risk": {"level": "medium", "score": 20}},
+        {"risk": {"level": "medium", "score": 20}},   # 차단 건수가 없는 결과로는 통과인지 알 수 없다
+    ])
+    def test_commit_whose_latest_review_did_not_pass_is_not_merged_on_an_older_pass(self, pipeline, latest):
+        # 같은 커밋을 다시 리뷰해 차단으로 끝나도 예전 통과 기록은 남는다. 통과 여부는 기록에서, 위험도는 최신 결과에서
+        # 따로 읽으면 차단 지적이 남은 커밋이 "통과했고 위험도 medium"으로 보여 사람 없이 합쳐진다.
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a")
+        rp.review.archive_result(latest, _git(wt, "rev-parse", "HEAD").strip())
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert error and "차단" in error
+        assert not (pipeline / "src" / "a.txt").exists()
+
     def test_merges_the_commit_that_was_checked_not_what_the_branch_points_to_later(self, pipeline, monkeypatch):
         # 확인과 merge 사이에 브랜치에 커밋이 더 붙어도, 합쳐지는 것은 리뷰어가 본 그 커밋이다.
         _start_work(pipeline, "a")
