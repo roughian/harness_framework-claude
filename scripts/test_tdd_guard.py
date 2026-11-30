@@ -223,3 +223,87 @@ def test_unanswered_repository_check_does_not_match_another_repository(worktrees
                        capture_output=True, text=True, cwd=main,
                        env={"PATH": f"{shim}:/usr/bin:/bin", "CLAUDE_PROJECT_DIR": str(main)})
     assert r.returncode == 0 and not r.stdout.strip(), r.stdout + r.stderr
+
+
+# ---------------------------------------------------------------------------
+# Rust: 단위 테스트를 같은 파일에 두는 것이 관례라, 이름이 같은 테스트 파일 대신 crate에 테스트가 있는지를 본다
+# ---------------------------------------------------------------------------
+
+def _rust_decision(project, rel, **tool_input):
+    """`.rs` 편집의 판정. tool_input으로 Write의 content, Edit의 new_string을 함께 넘긴다."""
+    payload = {"tool_input": {"file_path": str(project / rel), **tool_input}}
+    r = subprocess.run([str(HOOK)], input=json.dumps(payload), capture_output=True, text=True, cwd=project,
+                       env={"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "CLAUDE_PROJECT_DIR": str(project)})
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)["hookSpecificOutput"] if r.stdout.strip() else {}
+
+
+@pytest.fixture
+def crate(project):
+    """저장소 안의 crate 하나(crates/core). 테스트는 아직 없다."""
+    _touch(project, "crates/core/Cargo.toml", "crates/core/src/lib.rs")
+    return "crates/core"
+
+
+@pytest.mark.parametrize("path", ["src/lib.rs", "src/parse/mod.rs", "src/new/deep/scan.rs"])
+def test_rust_source_in_a_crate_without_tests_is_denied(project, crate, path):
+    assert _rust_decision(project, f"{crate}/{path}").get("permissionDecision") == "deny"
+
+
+def test_rust_denial_tells_both_ways_to_write_the_test(project, crate):
+    reason = _rust_decision(project, f"{crate}/src/lib.rs")["permissionDecisionReason"]
+    assert f"{crate}/src/lib.rs" in reason and f"{crate}/tests/" in reason and "#[cfg(test)]" in reason
+
+
+def test_rust_source_passes_once_the_crate_has_an_integration_test(project, crate):
+    _touch(project, f"{crate}/tests/parse.rs")
+    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
+
+
+def test_rust_tests_folder_without_a_rust_file_does_not_count(project, crate):
+    _touch(project, f"{crate}/tests/fixtures/sample.json")
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+
+
+def test_rust_test_in_another_crate_does_not_cover_this_one(project, crate):
+    _touch(project, "crates/other/Cargo.toml", "crates/other/tests/a.rs")
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+
+
+def test_rust_file_that_already_has_a_test_module_passes(project, crate):
+    (project / crate / "src/lib.rs").write_text("pub fn a() {}\n\n#[cfg(test)]\nmod tests {}\n")
+    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
+
+
+@pytest.mark.parametrize("field", ["content", "new_string"])
+def test_rust_edit_that_brings_its_test_module_passes(project, crate, field):
+    # Write의 content, Edit의 new_string. 테스트와 구현을 한 파일에 함께 쓰는 첫 편집이다.
+    text = "pub fn a() -> u8 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a_is_one() { assert_eq!(super::a(), 1); }\n}\n"
+    assert _rust_decision(project, f"{crate}/src/scan.rs", **{field: text}) == {}
+
+
+def test_rust_edit_without_a_test_module_is_denied(project, crate):
+    assert _rust_decision(project, f"{crate}/src/scan.rs", content="pub fn a() {}\n").get("permissionDecision") == "deny"
+
+
+@pytest.mark.parametrize("path", ["build.rs", "benches/scan.rs", "examples/demo.rs", "tests/parse.rs", "tests/common/mod.rs"])
+def test_rust_build_script_benches_examples_and_tests_pass(project, crate, path):
+    assert _rust_decision(project, f"{crate}/{path}") == {}
+
+
+def test_rust_file_outside_any_crate_is_not_judged(project):
+    # Cargo.toml이 없으면 cargo가 돌릴 테스트 자리도 없다(스크립트, 다른 도구가 만든 파일).
+    assert _rust_decision(project, "tools/gen.rs") == {}
+
+
+def test_crate_at_the_repository_root_is_judged(project):
+    _touch(project, "Cargo.toml")
+    assert _rust_decision(project, "src/main.rs").get("permissionDecision") == "deny"
+    _touch(project, "tests/cli.rs")
+    assert _rust_decision(project, "src/main.rs") == {}
+
+
+def test_cargo_toml_above_the_project_is_not_this_projects_crate(project):
+    # crate를 찾으러 프로젝트 밖까지 올라가지 않는다.
+    (project.parent / "Cargo.toml").write_text("")
+    assert _rust_decision(project, "tools/gen.rs") == {}

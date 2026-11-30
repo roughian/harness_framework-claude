@@ -19,6 +19,8 @@ def _is_ignored(path: str) -> bool:
     "phases/0-mvp/step0-output.json", "phases/0-mvp/run.log",
     # Claude Code가 에이전트마다 만드는 worktree(isolation: worktree). 무시하지 않으면 `git add -A`가 저장소 안의 저장소로 커밋한다.
     ".claude/worktrees/agent-a1/src/app/page.tsx", ".claude/worktrees/agent-a1/.git",
+    # cargo의 빌드 결과. 수 GB까지 커진다.
+    "target/debug/app", "crates/core/target/release/libcore.rlib",
 ])
 def test_secrets_and_generated_files_are_ignored(path):
     assert _is_ignored(path)

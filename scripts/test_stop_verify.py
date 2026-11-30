@@ -192,3 +192,130 @@ def test_unanswered_repository_check_does_not_move_verification_elsewhere(projec
     shim.chmod(0o755)
     assert _stop(project, cwd=other)[3] == ALL_CHECKS
     assert _npm_ran_in(project) == [project.resolve()]
+
+
+# ---------------------------------------------------------------------------
+# Rust: Cargo.toml이 있으면 cargo fmt·clippy·test도 돌린다
+# ---------------------------------------------------------------------------
+
+CARGO_CHECKS = ["fmt", "clippy", "test"]
+
+# cargo 대역: 부른 하위 명령과 폴더를 기록하고, CARGO_FAIL과 같은 하위 명령은 실패한다.
+FAKE_CARGO = """#!/bin/sh
+echo "$1" >> "$CARGO_LOG"
+pwd -P >> "$CARGO_LOG.cwd"
+if [ "$1" = "${CARGO_FAIL:-}" ]; then
+  echo "FAIL cargo $1"
+  echo "error from cargo $1" >&2
+  exit 101
+fi
+echo "ok cargo $1"
+"""
+
+
+def _commit_all(repo):
+    for args in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "more"]):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+
+@pytest.fixture
+def cargo(project):
+    """가짜 cargo를 가짜 npm 옆에 둔다."""
+    path = project.parent / "bin" / "cargo"
+    path.write_text(FAKE_CARGO)
+    path.chmod(0o755)
+    return path
+
+
+def _stop_rust(project, *, cargo_fail="", npm_fail="", path=None):
+    """반환: (종료 코드, stderr, npm이 돌린 스크립트, cargo가 돌린 하위 명령, cargo가 돈 폴더들)"""
+    log = project.parent / "cargo.log"
+    log.unlink(missing_ok=True)
+    Path(f"{log}.cwd").unlink(missing_ok=True)
+    os.environ.update(CARGO_LOG=str(log), CARGO_FAIL=cargo_fail)
+    saved_path = os.environ["PATH"]
+    if path is not None:
+        os.environ["PATH"] = path
+    try:
+        code, _, err, npm_ran = _stop(project, fail=npm_fail)
+    finally:
+        os.environ["PATH"] = saved_path
+        for key in ("CARGO_LOG", "CARGO_FAIL"):
+            os.environ.pop(key, None)
+    cwd_log = Path(f"{log}.cwd")
+    ran_in = [Path(line).resolve() for line in cwd_log.read_text().splitlines()] if cwd_log.exists() else []
+    return code, err, npm_ran, (log.read_text().split() if log.exists() else []), ran_in
+
+
+def _add(project, *paths):
+    for rel in paths:
+        path = project / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x\n")
+
+
+def test_rust_only_repository_is_verified(project, cargo):
+    (project / "package.json").unlink()
+    _add(project, "Cargo.toml", "src/lib.rs")
+    code, err, npm_ran, cargo_ran, ran_in = _stop_rust(project)
+    assert (code, err, npm_ran, cargo_ran) == (0, "", [], CARGO_CHECKS)
+    assert set(ran_in) == {project.resolve()}
+
+
+def test_crate_not_committed_yet_is_verified(project, cargo):
+    # 이 세션이 방금 만든 crate. 추적 전이어도 검증한다.
+    _add(project, "crates/core/Cargo.toml")
+    assert _stop_rust(project)[3] == CARGO_CHECKS
+
+
+def test_cargo_failure_blocks_and_reaches_claude(project, cargo):
+    _add(project, "Cargo.toml")
+    code, err, _, cargo_ran, _ = _stop_rust(project, cargo_fail="clippy")
+    assert code == 2 and cargo_ran == ["fmt", "clippy"]
+    assert "FAIL cargo clippy" in err and "error from cargo clippy" in err
+    assert "cargo fmt, clippy, test" in err
+
+
+def test_npm_and_cargo_both_run(project, cargo):
+    _add(project, "src-tauri/Cargo.toml")
+    code, _, npm_ran, cargo_ran, ran_in = _stop_rust(project)
+    assert (code, npm_ran, cargo_ran) == (0, ALL_CHECKS, CARGO_CHECKS)
+    assert set(ran_in) == {(project / "src-tauri").resolve()}
+
+
+def test_cargo_does_not_run_after_npm_failed(project, cargo):
+    _add(project, "Cargo.toml")
+    code, _, npm_ran, cargo_ran, _ = _stop_rust(project, npm_fail="lint")
+    assert (code, npm_ran, cargo_ran) == (2, ["lint"], [])
+
+
+def test_workspace_members_are_checked_once_from_the_top_manifest(project, cargo):
+    _add(project, "Cargo.toml", "crates/a/Cargo.toml", "crates/b/Cargo.toml")
+    _, _, _, cargo_ran, ran_in = _stop_rust(project)
+    assert cargo_ran == CARGO_CHECKS and set(ran_in) == {project.resolve()}
+
+
+def test_separate_crates_are_each_checked(project, cargo):
+    _add(project, "crates/a/Cargo.toml", "crates/a/vendor/x/Cargo.toml", "tools/my gen/Cargo.toml")
+    _, _, _, cargo_ran, ran_in = _stop_rust(project)
+    assert cargo_ran == CARGO_CHECKS * 2
+    assert set(ran_in) == {(project / "crates/a").resolve(), (project / "tools/my gen").resolve()}
+
+
+def test_generated_and_ignored_crates_are_left_out(project, cargo):
+    # .fast/는 fast-anything이 만드는 포팅 작업 폴더, target/은 cargo의 빌드 결과다.
+    (project / ".gitignore").write_text("target/\n")
+    _add(project, ".fast/ports/p1/Cargo.toml", "target/package/x/Cargo.toml")
+    assert _stop_rust(project)[2:4] == (ALL_CHECKS, [])
+
+
+def test_missing_cargo_blocks_instead_of_passing(project, tmp_path):
+    # Cargo.toml은 있는데 cargo가 없으면 검증하지 못한 것이다. 통과로 끝내지 않는다.
+    import shutil
+    path = f"{project.parent / 'bin'}:/usr/bin:/bin"
+    if shutil.which("cargo", path=path):
+        pytest.skip("cargo가 시스템 기본 경로에 설치돼 있다")
+    _add(project, "Cargo.toml")
+    code, err, npm_ran, _, _ = _stop_rust(project, path=path)
+    assert code == 2 and "cargo" in err and "rustup" in err
+    assert npm_ran == ALL_CHECKS

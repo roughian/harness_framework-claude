@@ -5,6 +5,9 @@ next-env.d.ts
 tsconfig.tsbuildinfo
 coverage/
 
+# cargo 빌드 결과 (Rust crate가 있는 프로젝트)
+target/
+
 # 비밀값 — execute.py가 `git add -A`로 커밋하고 --push로 올린다. 예시 파일만 저장소에 둔다.
 .env*
 !.env.example

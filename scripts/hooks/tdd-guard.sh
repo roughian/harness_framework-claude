@@ -136,6 +136,57 @@ case "$NAME" in
       }'
     fi
     ;;
+  *.rs)
+    # Rust는 단위 테스트를 구현과 같은 파일(#[cfg(test)] 모듈)에 두는 것이 관례다. 이름이 같은 테스트 파일을 찾지 않고,
+    # 이 파일이 속한 crate에 돌릴 테스트가 있는지를 본다.
+    # crate: 가장 가까운 Cargo.toml이 있는 폴더. 프로젝트 밖까지 올라가지 않는다. 없으면 cargo가 돌릴 자리가 없으니 판정하지 않는다.
+    CRATE_REL=$(dirname "$REL")
+    while [ ! -f "$PROJECT_ROOT/$CRATE_REL/Cargo.toml" ]; do
+      if [ "$CRATE_REL" = "." ]; then
+        exit 0
+      fi
+      CRATE_REL=$(dirname "$CRATE_REL")
+    done
+    if [ "$CRATE_REL" = "." ]; then
+      IN_CRATE="$REL"
+      TESTS_REL="tests"
+    else
+      IN_CRATE="${REL#"$CRATE_REL"/}"
+      TESTS_REL="$CRATE_REL/tests"
+    fi
+
+    # 빌드 스크립트·벤치·예제는 테스트 대상이 아니다. (tests/ 아래는 위에서 이미 통과했다.)
+    case "$IN_CRATE" in
+      build.rs|benches/*|examples/*)
+        exit 0
+        ;;
+    esac
+
+    TEST_FOUND=false
+    # 1) crate의 통합 테스트
+    if [ -d "$PROJECT_ROOT/$TESTS_REL" ] \
+       && find "$PROJECT_ROOT/$TESTS_REL" -type f -name '*.rs' -print -quit 2>/dev/null | grep -q .; then
+      TEST_FOUND=true
+    # 2) 이 파일에 이미 테스트 모듈이 있다
+    elif [ -f "$PROJECT_ROOT/$REL" ] && grep -qF '#[cfg(test)]' "$PROJECT_ROOT/$REL"; then
+      TEST_FOUND=true
+    # 3) 지금 쓰는 내용(Write의 content, Edit의 new_string)이 테스트 모듈을 함께 가져온다
+    elif printf '%s' "$INPUT" | jq -r '(.tool_input.content // "") + "\n" + (.tool_input.new_string // "")' 2>/dev/null \
+         | grep -qF '#[cfg(test)]'; then
+      TEST_FOUND=true
+    fi
+
+    if [ "$TEST_FOUND" = false ]; then
+      REASON="TDD GUARD: '${REL}'이 속한 crate에 테스트가 없습니다. 구현 코드를 작성하기 전에 테스트를 먼저 작성하세요. (통합 테스트 파일 ${TESTS_REL}/<이름>.rs 를 먼저 쓰거나, 이 파일에 #[cfg(test)] 테스트 모듈을 구현과 함께 쓴다)"
+      jq -n --arg reason "$REASON" '{
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: $reason
+        }
+      }'
+    fi
+    ;;
 esac
 
 exit 0
