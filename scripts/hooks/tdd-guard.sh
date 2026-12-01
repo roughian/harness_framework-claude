@@ -162,17 +162,31 @@ case "$NAME" in
         ;;
     esac
 
+    # 따로 둔 단위 테스트 파일은 테스트 파일이다: 부모에 `#[cfg(test)] mod tests;`를 두고 본문을 tests.rs에 두는 방식.
+    # 이름 전체로 맞춘다. latest.rs, contests.rs는 구현이다.
+    case "$NAME" in
+      tests.rs|test.rs|*_tests.rs|*_test.rs)
+        exit 0
+        ;;
+    esac
+
+    # 테스트 모듈 표시: 모듈에 붙이는 #[cfg(test)]와 파일 전체에 거는 #![cfg(test)]
+    TEST_MARK='#!?\[cfg\(test\)\]'
+
     TEST_FOUND=false
-    # 1) crate의 통합 테스트
+    # 1) crate의 통합 테스트. cargo가 돌리는 것은 tests/<이름>.rs 와 tests/<이름>/main.rs 뿐이다.
+    #    tests/common/mod.rs 같은 보조 파일만 남았으면 돌 테스트가 없다.
     if [ -d "$PROJECT_ROOT/$TESTS_REL" ] \
-       && find "$PROJECT_ROOT/$TESTS_REL" -type f -name '*.rs' -print -quit 2>/dev/null | grep -q .; then
+       && { find "$PROJECT_ROOT/$TESTS_REL" -mindepth 1 -maxdepth 1 -type f -name '*.rs' -print -quit 2>/dev/null
+            find "$PROJECT_ROOT/$TESTS_REL" -mindepth 2 -maxdepth 2 -type f -name main.rs -print -quit 2>/dev/null
+          } | grep -q .; then
       TEST_FOUND=true
     # 2) 이 파일에 이미 테스트 모듈이 있다
-    elif [ -f "$PROJECT_ROOT/$REL" ] && grep -qF '#[cfg(test)]' "$PROJECT_ROOT/$REL"; then
+    elif [ -f "$PROJECT_ROOT/$REL" ] && grep -qE "$TEST_MARK" "$PROJECT_ROOT/$REL"; then
       TEST_FOUND=true
     # 3) 지금 쓰는 내용(Write의 content, Edit의 new_string)이 테스트 모듈을 함께 가져온다
     elif printf '%s' "$INPUT" | jq -r '(.tool_input.content // "") + "\n" + (.tool_input.new_string // "")' 2>/dev/null \
-         | grep -qF '#[cfg(test)]'; then
+         | grep -qE "$TEST_MARK"; then
       TEST_FOUND=true
     fi
 

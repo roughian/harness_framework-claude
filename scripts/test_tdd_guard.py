@@ -265,6 +265,35 @@ def test_rust_tests_folder_without_a_rust_file_does_not_count(project, crate):
     assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
 
 
+@pytest.mark.parametrize("helper", ["tests/common/mod.rs", "tests/fixtures/input.rs", "tests/support/deep/util.rs"])
+def test_rust_test_helper_alone_is_not_a_test_cargo_runs(project, crate, helper):
+    # cargo가 통합 테스트로 돌리는 것은 tests/<이름>.rs 와 tests/<이름>/main.rs 뿐이다. 보조 파일만 남았으면 돌 테스트가 없다.
+    _touch(project, f"{crate}/{helper}")
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+
+
+def test_rust_integration_test_in_its_own_folder_counts(project, crate):
+    _touch(project, f"{crate}/tests/cli/main.rs")
+    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
+
+
+@pytest.mark.parametrize("path", ["src/parse/tests.rs", "src/tests.rs", "src/parse_tests.rs", "src/parse_test.rs"])
+def test_rust_unit_test_file_kept_apart_passes(project, crate, path):
+    # 부모에 `#[cfg(test)] mod tests;`를 두고 본문을 따로 두는 방식. 테스트 파일이라 새로 쓸 때도 고칠 때도 막지 않는다.
+    assert _rust_decision(project, f"{crate}/{path}", content="use super::*;\n#[test]\nfn t() {}\n") == {}
+    _touch(project, f"{crate}/{path}")
+    assert _rust_decision(project, f"{crate}/{path}", new_string="assert!(true);") == {}
+
+
+def test_rust_file_marked_test_only_as_a_whole_passes(project, crate):
+    assert _rust_decision(project, f"{crate}/src/checks.rs", content="#![cfg(test)]\nuse super::*;\n") == {}
+
+
+@pytest.mark.parametrize("path", ["src/latest.rs", "src/contests.rs", "src/attest.rs"])
+def test_rust_name_that_only_contains_test_is_still_implementation(project, crate, path):
+    assert _rust_decision(project, f"{crate}/{path}").get("permissionDecision") == "deny"
+
+
 def test_rust_test_in_another_crate_does_not_cover_this_one(project, crate):
     _touch(project, "crates/other/Cargo.toml", "crates/other/tests/a.rs")
     assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"

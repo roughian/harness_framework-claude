@@ -23,7 +23,7 @@ Rust는 이득이 있는 곳에만 쓴다. 프로젝트 전체를 Rust로 만들
 
 ## 3. 경계
 
-- Rust 코드는 `crates/<이름>/`에 두고 저장소 루트의 `Cargo.toml` workspace에 넣는다(Tauri처럼 도구가 자리를 정하는 경우는 그 자리). 이유: 종료 검증 훅이 맨 위 `Cargo.toml`에서 `cargo`를 한 번 돌려 전체를 본다.
+- Rust 코드는 `crates/<이름>/`에 두고 저장소 루트의 `Cargo.toml` workspace에 넣는다(Tauri처럼 도구가 자리를 정하는 경우는 그 자리). 이유: 종료 검증 훅이 workspace마다 `cargo`를 한 번씩 돌린다. workspace 밖에 따로 둔 crate가 늘면 그만큼 검증이 길어진다.
 - 다른 언어와는 단순한 값(숫자, 문자열, 목록, 맵)만 주고받는다. 이 인터페이스는 병렬 작업 전에 `docs/ARCHITECTURE.md`의 공유 컨벤션에 확정한다.
 - `unsafe`는 쓰지 않는다. 꼭 필요하면 가장 작은 범위에 `// SAFETY:` 주석과 함께 쓴다.
 - 테스트 먼저. crate의 `tests/<이름>.rs`를 먼저 쓰거나, 구현 파일에 `#[cfg(test)]` 모듈을 구현과 함께 쓴다. `tdd-guard` 훅이 둘 다 없는 `.rs` 편집을 막는다.

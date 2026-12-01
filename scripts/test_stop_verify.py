@@ -201,7 +201,29 @@ def test_unanswered_repository_check_does_not_move_verification_elsewhere(projec
 CARGO_CHECKS = ["fmt", "clippy", "test"]
 
 # cargo 대역: 부른 하위 명령과 폴더를 기록하고, CARGO_FAIL과 같은 하위 명령은 실패한다.
+# locate-project는 cargo의 규칙을 흉내 낸다: 자기 자신이나 위쪽에서 가장 가까운, [workspace]가 있는 manifest가 workspace의 맨 위다.
+# 없으면 자기 자신이다. `broken`이 든 manifest는 읽지 못한다.
 FAKE_CARGO = """#!/bin/sh
+if [ "$1" = "locate-project" ]; then
+  for arg in "$@"; do manifest="$arg"; done
+  if grep -q broken "$manifest"; then
+    echo "error: failed to parse manifest at $manifest" >&2
+    exit 101
+  fi
+  dir=$(cd "$(dirname "$manifest")" && pwd -P)
+  top=$(git -C "$dir" rev-parse --show-toplevel)
+  found="$dir/Cargo.toml"
+  while :; do
+    if [ -f "$dir/Cargo.toml" ] && grep -q "\\[workspace\\]" "$dir/Cargo.toml"; then
+      found="$dir/Cargo.toml"
+      break
+    fi
+    [ "$dir" = "$top" ] && break
+    dir=$(dirname "$dir")
+  done
+  echo "$found"
+  exit 0
+fi
 echo "$1" >> "$CARGO_LOG"
 pwd -P >> "$CARGO_LOG.cwd"
 if [ "$1" = "${CARGO_FAIL:-}" ]; then
@@ -290,16 +312,42 @@ def test_cargo_does_not_run_after_npm_failed(project, cargo):
 
 
 def test_workspace_members_are_checked_once_from_the_top_manifest(project, cargo):
-    _add(project, "Cargo.toml", "crates/a/Cargo.toml", "crates/b/Cargo.toml")
+    _add(project, "crates/a/Cargo.toml", "crates/b/Cargo.toml")
+    (project / "Cargo.toml").write_text("[workspace]\nmembers = ['crates/*']\n")
     _, _, _, cargo_ran, ran_in = _stop_rust(project)
     assert cargo_ran == CARGO_CHECKS and set(ran_in) == {project.resolve()}
 
 
 def test_separate_crates_are_each_checked(project, cargo):
-    _add(project, "crates/a/Cargo.toml", "crates/a/vendor/x/Cargo.toml", "tools/my gen/Cargo.toml")
+    _add(project, "crates/a/Cargo.toml", "tools/my gen/Cargo.toml")
     _, _, _, cargo_ran, ran_in = _stop_rust(project)
     assert cargo_ran == CARGO_CHECKS * 2
     assert set(ran_in) == {(project / "crates/a").resolve(), (project / "tools/my gen").resolve()}
+
+
+def test_crate_below_another_manifest_but_outside_its_workspace_is_checked(project, cargo):
+    # 폴더가 아래에 있다고 그 workspace의 구성원인 것은 아니다(예: 루트 workspace에서 뺀 src-tauri).
+    # 어느 workspace에 속하는지는 cargo에게 묻는다.
+    (project / "Cargo.toml").write_text("[workspace]\nmembers = ['crates/*']\nexclude = ['src-tauri']\n")
+    _add(project, "crates/a/Cargo.toml")
+    (project / "src-tauri").mkdir()
+    (project / "src-tauri/Cargo.toml").write_text("[package]\nname = 'app'\n[workspace]\n")
+    _, _, _, cargo_ran, ran_in = _stop_rust(project)
+    assert cargo_ran == CARGO_CHECKS * 2
+    assert set(ran_in) == {project.resolve(), (project / "src-tauri").resolve()}
+
+
+def test_nested_crate_without_a_workspace_above_is_checked(project, cargo):
+    _add(project, "Cargo.toml", "tools/gen/Cargo.toml")
+    _, _, _, _, ran_in = _stop_rust(project)
+    assert set(ran_in) == {project.resolve(), (project / "tools/gen").resolve()}
+
+
+def test_manifest_cargo_cannot_read_blocks(project, cargo):
+    _add(project, "crates/a/Cargo.toml")
+    (project / "crates/a/Cargo.toml").write_text("broken\n")
+    code, err, _, cargo_ran, _ = _stop_rust(project)
+    assert code == 2 and cargo_ran == [] and "failed to parse manifest" in err
 
 
 def test_generated_and_ignored_crates_are_left_out(project, cargo):

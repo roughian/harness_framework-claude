@@ -38,42 +38,24 @@ if [ -n "$SESSION_CWD" ] && [ -d "$SESSION_CWD" ] && [ -n "$ROOT" ]; then
 fi
 cd "$ROOT" 2>/dev/null || exit 0
 
-# cargo_dirs: cargo를 돌릴 폴더들(한 줄에 하나). Cargo.toml이 있는 폴더 가운데 다른 Cargo.toml 폴더 아래에 있지 않은 것.
-# workspace는 맨 위 manifest에서 한 번 돌리면 member까지 본다. .gitignore 대상(target/)과 .fast/(fast-anything의 포팅 작업 폴더)는 뺀다.
+# cargo_manifests: 이 체크아웃의 Cargo.toml들(한 줄에 하나). .gitignore 대상(target/)과 .fast/(fast-anything의 포팅 작업 폴더)는 뺀다.
 # 아직 커밋하지 않은 crate도 넣는다(--others). git 저장소가 아니면 루트의 Cargo.toml만 본다.
-cargo_dirs() {
-  local manifest dir kept="" nested k
+cargo_manifests() {
+  local manifest
   {
     git -c core.quotePath=false ls-files --cached --others --exclude-standard -- Cargo.toml '*/Cargo.toml' 2>/dev/null \
       || { [ -f Cargo.toml ] && echo Cargo.toml; }
-  } | awk -F/ '{ print NF "\t" $0 }' | sort -n | cut -f2- | while IFS= read -r manifest; do
+  } | while IFS= read -r manifest; do
     [ -f "$manifest" ] || continue
     case "/$manifest" in
       */.fast/*) continue ;;
     esac
-    dir=$(dirname "$manifest")
-    nested=false
-    while IFS= read -r k; do
-      [ -n "$k" ] || continue
-      if [ "$k" = "." ]; then
-        nested=true
-      fi
-      case "$dir/" in
-        "$k"/*) nested=true ;;
-      esac
-    done <<KEPT
-$kept
-KEPT
-    if [ "$nested" = false ]; then
-      kept="$kept
-$dir"
-      printf '%s\n' "$dir"
-    fi
+    printf '%s\n' "$manifest"
   done
 }
 
-CARGO_DIRS=$(cargo_dirs)
-if [ ! -f package.json ] && [ -z "$CARGO_DIRS" ]; then
+CARGO_MANIFESTS=$(cargo_manifests)
+if [ ! -f package.json ] && [ -z "$CARGO_MANIFESTS" ]; then
   exit 0
 fi
 
@@ -102,24 +84,34 @@ fi
 
 # run_checks: 앞의 검사가 실패하면 뒤의 것은 돌리지 않는다.
 run_checks() {
-  local dir
+  local manifest root roots="" dir
   if [ -f package.json ]; then
     npm run lint --if-present && npm run build --if-present && npm run test --if-present || return
   fi
-  [ -n "$CARGO_DIRS" ] || return 0
+  [ -n "$CARGO_MANIFESTS" ] || return 0
   # Cargo.toml은 있는데 cargo가 없으면 검증하지 못한 것이다. 통과로 끝내지 않는다.
   if ! command -v cargo >/dev/null 2>&1; then
     echo "cargo가 없어 Rust 코드를 검증하지 못했습니다. Rust 도구를 설치한 뒤 다시 시도하세요(https://rustup.rs)."
     return 127
   fi
-  # 폴더 목록은 3번으로 읽는다. 표준 입력으로 주면 cargo가 돌린 프로그램이 나머지 줄을 읽어 버릴 수 있다.
+  # 각 manifest가 속한 workspace의 맨 위 manifest를 cargo에게 묻고, 그 폴더마다 한 번씩 돌린다.
+  # 폴더 위치로 짐작하지 않는다. 다른 Cargo.toml 아래에 있어도 그 workspace의 구성원이 아닐 수 있다(exclude, 따로 둔 crate).
+  # 목록은 3번으로 읽는다. 표준 입력으로 주면 cargo가 돌린 프로그램이 나머지 줄을 읽어 버릴 수 있다.
+  while IFS= read -r manifest <&3; do
+    root=$(cargo locate-project --workspace --message-format plain --manifest-path "$manifest") || return
+    roots="$roots$(dirname "$root")
+"
+  done 3<<MANIFESTS
+$CARGO_MANIFESTS
+MANIFESTS
   while IFS= read -r dir <&3; do
+    [ -n "$dir" ] || continue
     ( cd "$dir" \
       && cargo fmt --all -- --check \
       && cargo clippy --workspace --all-targets -- -D warnings \
       && cargo test --workspace ) || return
   done 3<<DIRS
-$CARGO_DIRS
+$(printf '%s' "$roots" | sort -u)
 DIRS
 }
 
@@ -127,7 +119,7 @@ RAN=""
 if [ -f package.json ]; then
   RAN="npm run lint, build, test"
 fi
-if [ -n "$CARGO_DIRS" ]; then
+if [ -n "$CARGO_MANIFESTS" ]; then
   RAN="${RAN:+$RAN, }cargo fmt, clippy, test"
 fi
 
