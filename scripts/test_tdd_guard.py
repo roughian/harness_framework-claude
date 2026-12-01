@@ -332,6 +332,68 @@ def test_rust_declared_test_path_cannot_point_outside_the_crate(project, crate):
     assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
 
 
+def test_rust_declared_test_without_a_path_is_looked_up_by_its_name(project, crate):
+    # path를 적지 않은 [[test]]는 tests/<name>.rs 다.
+    _manifest(project, crate, "[package]\nname = 'core'\nautotests = false\n\n[[test]]\nname = 'api'\n")
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+    _touch(project, f"{crate}/tests/api.rs")
+    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
+
+
+@pytest.mark.parametrize("setting", ["autotests = false", "autotests=false  # 직접 적는다", 'name = "core"\nautotests = false'])
+def test_rust_tests_cargo_was_told_not_to_find_do_not_count(project, crate, setting):
+    # autotests = false 면 cargo는 tests/ 를 스스로 찾지 않는다. [[test]]에 적은 것만 돈다.
+    _touch(project, f"{crate}/tests/parse.rs")
+    _manifest(project, crate, f"[package]\n{setting}\n")
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+    _manifest(project, crate, f"[package]\n{setting}\n\n[[test]]\nname = 'parse'\n")
+    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
+
+
+def test_rust_autotests_setting_of_another_table_is_not_the_packages(project, crate):
+    _touch(project, f"{crate}/tests/parse.rs")
+    _manifest(project, crate, "[package]\nname = 'core'\n\n[package.metadata.x]\nautotests = false\n")
+    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
+
+
+# ---------------------------------------------------------------------------
+# 상대 경로: 세션이 일하던 폴더(훅 입력의 cwd) 기준이다
+# ---------------------------------------------------------------------------
+
+def _decision_from(project, cwd, file_path):
+    payload = {"cwd": str(cwd), "tool_input": {"file_path": file_path}}
+    r = subprocess.run([str(HOOK)], input=json.dumps(payload), capture_output=True, text=True, cwd=project,
+                       env={"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "CLAUDE_PROJECT_DIR": str(project)})
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] if r.stdout.strip() else "allow"
+
+
+def test_relative_path_from_a_subfolder_finds_the_test_there(project):
+    # 세션이 app/ 에서 ui/bots.js 를 고친다. 프로젝트 루트에 붙여 읽으면 app/__tests__/bots.test.js 를 찾지 못한다.
+    _touch(project, "app/ui/bots.js", "app/__tests__/bots.test.js")
+    assert _decision_from(project, project / "app", "ui/bots.js") == "allow"
+    assert _decision_from(project, project / "app", "./ui/bots.js") == "allow"
+    assert _decision_from(project, project / "app" / "ui", "../ui/bots.js") == "allow"
+
+
+def test_relative_path_from_a_subfolder_is_still_denied_without_a_test(project):
+    _touch(project, "app/ui/bots.js", "ui/__tests__/bots.test.js")  # 루트에 붙여 읽었을 때만 맞는 자리의 테스트
+    assert _decision_from(project, project / "app", "ui/bots.js") == "deny"
+
+
+def test_relative_path_from_a_worktree_is_judged_in_that_worktree(worktrees):
+    main, nested = worktrees["main"], worktrees["nested"]
+    _touch(nested, "tests/cart.test.ts")
+    assert _decision_from(main, nested, "src/lib/cart.ts") == "allow"
+    assert _decision_from(main, main, "src/lib/cart.ts") == "deny"
+
+
+def test_relative_path_from_outside_the_project_is_not_this_projects_business(project, tmp_path):
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    assert _decision_from(project, other, "src/lib/pay.ts") == "allow"
+
+
 def test_rust_test_in_another_crate_does_not_cover_this_one(project, crate):
     _touch(project, "crates/other/Cargo.toml", "crates/other/tests/a.rs")
     assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"

@@ -16,6 +16,32 @@ if [ -z "$FILE_PATH" ]; then
   exit 0
 fi
 
+# 상대 경로는 세션이 일하던 폴더(훅 입력의 cwd) 기준이다. 프로젝트 루트에 붙여 읽으면, 하위 폴더에서 일하는 세션의
+# `ui/bots.js`가 다른 파일을 가리켜 그 폴더에 있는 테스트를 찾지 못한다. cwd가 없으면 아래에서 프로젝트 루트 기준으로 읽는다.
+case "$FILE_PATH" in
+  /*) ;;
+  *)
+    SESSION_CWD=$(echo "$INPUT" | jq -r '.cwd // empty')
+    case "$SESSION_CWD" in
+      /*) FILE_PATH="${SESSION_CWD%/}/${FILE_PATH#./}" ;;
+    esac
+    ;;
+esac
+# `..`·`.`이 든 경로는 글자 그대로는 프로젝트 루트와 견줄 수 없다. 가장 가까운, 있는 폴더에서 풀어 쓴다(링크는 따라가지 않는다).
+case "$FILE_PATH" in
+  /*/../*|/*/./*|/../*|/./*)
+    TAIL=$(basename "$FILE_PATH")
+    HEAD_DIR=$(dirname "$FILE_PATH")
+    while [ ! -d "$HEAD_DIR" ] && [ "$HEAD_DIR" != "/" ]; do
+      TAIL="$(basename "$HEAD_DIR")/$TAIL"
+      HEAD_DIR=$(dirname "$HEAD_DIR")
+    done
+    if RESOLVED=$(cd "$HEAD_DIR" 2>/dev/null && pwd); then
+      FILE_PATH="${RESOLVED%/}/$TAIL"
+    fi
+    ;;
+esac
+
 # 프로젝트 루트 기준 경로(REL)로 판정한다. 절대 경로 전체로 보면 프로젝트 밖 폴더 이름(…/contest/…, …/tests/…)에 규칙이 걸린다.
 PROJECT_ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 PROJECT_ROOT="${PROJECT_ROOT%/}"
@@ -173,8 +199,9 @@ case "$NAME" in
     # 테스트 모듈 표시: 모듈에 붙이는 #[cfg(test)]와 파일 전체에 거는 #![cfg(test)]
     TEST_MARK='#!?\[cfg\(test\)\]'
 
-    # declared_rust_test_exists <crate 폴더>: Cargo.toml의 [[test]] 표에 적힌 path 가운데 실제로 있는 .rs 파일이 있으면 성공.
-    # 다른 표([[bench]]·[[example]]·[[bin]]·[lib])의 path는 테스트가 아니다. crate 밖을 가리키는 경로(절대 경로, ..)는 세지 않는다.
+    # declared_rust_test_exists <crate 폴더>: Cargo.toml의 [[test]] 표가 가리키는 .rs 파일 가운데 실제로 있는 것이 있으면 성공.
+    # path를 적지 않은 표는 tests/<name>.rs 다. 다른 표([[bench]]·[[example]]·[[bin]]·[lib])의 path는 테스트가 아니다.
+    # crate 밖을 가리키는 경로(절대 경로, ..)는 세지 않는다.
     declared_rust_test_exists() {
       local declared
       while IFS= read -r declared; do
@@ -186,25 +213,44 @@ case "$NAME" in
         esac
       done <<DECLARED
 $(awk '
-  /^[[:space:]]*\[/ { in_test = ($0 ~ /^[[:space:]]*\[\[test\]\][[:space:]]*(#.*)?$/) ; next }
-  in_test && /^[[:space:]]*path[[:space:]]*=/ {
-    line = $0
-    sub(/^[[:space:]]*path[[:space:]]*=[[:space:]]*/, "", line)
+  function value(line,    quote, end) {
+    sub(/^[^=]*=[[:space:]]*/, "", line)
     quote = substr(line, 1, 1)
-    if (quote != "\"" && quote != "\047") next
+    if (quote != "\"" && quote != "\047") return ""
     line = substr(line, 2)
     end = index(line, quote)
-    if (end > 1) print substr(line, 1, end - 1)
+    return end > 1 ? substr(line, 1, end - 1) : ""
   }
+  function flush() {
+    if (in_test) {
+      if (path != "") print path
+      else if (name != "") print "tests/" name ".rs"
+    }
+    path = ""; name = ""
+  }
+  /^[[:space:]]*\[/ { flush(); in_test = ($0 ~ /^[[:space:]]*\[\[test\]\][[:space:]]*(#.*)?$/); next }
+  in_test && /^[[:space:]]*path[[:space:]]*=/ { path = value($0) }
+  in_test && /^[[:space:]]*name[[:space:]]*=/ { name = value($0) }
+  END { flush() }
 ' "$1/Cargo.toml" 2>/dev/null)
 DECLARED
       return 1
     }
 
+    # rust_autotests_off <crate 폴더>: [package]에 autotests = false 가 있으면 성공. 그러면 cargo는 tests/를 스스로 찾지 않고
+    # [[test]]에 적은 것만 돌린다.
+    rust_autotests_off() {
+      awk '
+        /^[[:space:]]*\[/ { in_package = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*(#.*)?$/); next }
+        in_package && /^[[:space:]]*autotests[[:space:]]*=[[:space:]]*false[[:space:]]*(#.*)?$/ { found = 1 }
+        END { exit found ? 0 : 1 }
+      ' "$1/Cargo.toml" 2>/dev/null
+    }
+
     TEST_FOUND=false
-    # 1) crate의 통합 테스트. cargo가 돌리는 것은 tests/<이름>.rs 와 tests/<이름>/main.rs 뿐이다.
+    # 1) crate의 통합 테스트. cargo가 스스로 찾아 돌리는 것은 tests/<이름>.rs 와 tests/<이름>/main.rs 뿐이다(autotests를 끄지 않았을 때).
     #    tests/common/mod.rs 같은 보조 파일만 남았으면 돌 테스트가 없다.
-    if [ -d "$PROJECT_ROOT/$TESTS_REL" ] \
+    if ! rust_autotests_off "$PROJECT_ROOT/$CRATE_REL" && [ -d "$PROJECT_ROOT/$TESTS_REL" ] \
        && { find "$PROJECT_ROOT/$TESTS_REL" -mindepth 1 -maxdepth 1 -type f -name '*.rs' -print -quit 2>/dev/null
             find "$PROJECT_ROOT/$TESTS_REL" -mindepth 2 -maxdepth 2 -type f -name main.rs -print -quit 2>/dev/null
           } | grep -q .; then
