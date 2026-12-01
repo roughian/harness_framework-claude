@@ -619,6 +619,8 @@ def git_log(executor):
         # 커밋을 묻는 명령에만 해시로 답한다. 목록을 내는 명령(status, ls-files, diff --name-status)은 빈 목록이다:
         # 고정 AC 경로에 바뀐 것이 없는 작업 폴더.
         is_commit_query = args[0] in ("rev-parse", "merge-base")
+        if args[0] == "show":   # 기준 커밋의 index.json: AC를 적은 step이 없는 phase
+            return MagicMock(returncode=0, stdout=json.dumps({"steps": []}), stderr="")
         return MagicMock(returncode=0, stdout="abc1234\n" if is_commit_query else "", stderr="")
 
     executor._run_git = fake_git
@@ -1132,7 +1134,7 @@ class TestLimitWaitRecord:
     def test_review_fix_wait_counts_toward_the_phase(self, executor, phase_dir):
         limited = subprocess.CompletedProcess("claude", 1, "", "Claude AI usage limit reached|1760000000")
         ok = subprocess.CompletedProcess("claude", 0, "{}", "")
-        executor._run_git = MagicMock(return_value=subprocess.CompletedProcess("git", 0, "", ""))
+        executor._run_git = _git()
         with patch.object(executor, "_run_claude", side_effect=[limited, ok]), patch.object(ex.time, "sleep"), \
              patch.object(ex.review, "build_fix_prompt", return_value="fix"):
             executor._fix_review_findings({})
@@ -1297,7 +1299,7 @@ class TestUsageLimit:
     def test_review_fix_session_waits_out_limit(self, executor):
         limited = subprocess.CompletedProcess("claude", 1, "", "Claude AI usage limit reached|1760000000")
         ok = subprocess.CompletedProcess("claude", 0, "{}", "")
-        executor._run_git = MagicMock(return_value=subprocess.CompletedProcess("git", 0, "", ""))
+        executor._run_git = _git()
         with patch.object(executor, "_run_claude", side_effect=[limited, ok]) as run, \
              patch.object(ex.time, "sleep") as sleep, patch.object(ex.review, "build_fix_prompt", return_value="fix"):
             executor._fix_review_findings({})
@@ -1324,12 +1326,15 @@ class TestUsageLimit:
 AC_STEP = {"step": 2, "name": "ui", "ac": "pytest tests/ac", "ac_files": ["tests/ac/test_ui.py"]}
 
 
-def _git(diff_code=0, checkout_code=0, cat_code=0, head="head1"):
+def _git(diff_code=0, checkout_code=0, cat_code=0, head="head1", start=()):
+    """start: 기준 커밋의 index.json에 적힌 step 목록(git show로 읽는다). 문자열이면 그 내용을 그대로 낸다."""
     codes = {("diff", "--quiet"): diff_code, ("checkout",): checkout_code, ("cat-file",): cat_code}
+    shown = start if isinstance(start, str) else json.dumps({"steps": list(start)})
     def run(*args):
         command = tuple(arg for arg in args if arg != "--literal-pathspecs")   # 하위 명령 앞의 전역 옵션
         code = codes.get(command[:2], codes.get(command[:1], 0))
-        return subprocess.CompletedProcess(["git", *args], code, head + "\n" if command[0] == "rev-parse" else "", "")
+        out = {"rev-parse": head + "\n", "show": shown}.get(command[0], "")
+        return subprocess.CompletedProcess(["git", *args], code, out, "")
     return MagicMock(side_effect=run)
 
 
@@ -1428,6 +1433,34 @@ class TestFixedAc:
         executor._run_git = _git(head="later")
         assert executor._ac_base() == "first"
         assert json.loads((phase_dir / "index.json").read_text())["ac_base"] == "first"
+
+    def test_step_is_judged_by_the_ac_at_the_phase_start_not_by_one_an_earlier_worker_edited(self, executor, phase_dir):
+        # worker는 index.json을 고친다(status·summary). 앞 step의 worker가 뒤 step의 ac를 느슨하게 고치거나 ac_files에서
+        # 파일을 빼면, 뒤 step은 그 커맨드로 판정되고 고친 AC 파일도 되돌려지지 않는다.
+        executor._run_git = _git(diff_code=1, start=[AC_STEP])
+        loosened = {"step": 2, "name": "ui", "ac": "true", "ac_files": []}
+        with patch.object(executor, "_invoke_until_unlimited", return_value=_out(0, "{}")), \
+             _ac_run(1, "FAILED test_ui") as run, patch.object(executor, "_record_progress"), pytest.raises(SystemExit):
+            executor._execute_single_step(loosened)
+        assert {call.args[0] for call in run.call_args_list} == {"pytest tests/ac"}
+        executor._run_git.assert_any_call("--literal-pathspecs", "checkout", "head1", "--", "tests/ac/test_ui.py")
+
+    def test_ac_added_after_the_phase_start_is_used(self, executor, phase_dir):
+        # 기준 커밋에서 AC가 없던 step에 더한 AC는 판정을 느슨하게 하지 못한다. 오케스트레이터가 더한 것이면 그대로 쓴다.
+        executor._run_git = _git(start=[{"step": 2, "name": "ui"}])
+        with patch.object(executor, "_invoke_until_unlimited", return_value=_out(0, "{}")), \
+             _ac_run(1, "FAILED test_ui") as run, patch.object(executor, "_record_progress"), pytest.raises(SystemExit):
+            executor._execute_single_step(AC_STEP)
+        assert run.call_args.args[0] == "pytest tests/ac"
+
+    def test_unreadable_index_at_the_phase_start_blocks_the_step_before_the_worker(self, executor, phase_dir):
+        # 기준 커밋의 AC를 모르면 지금 index.json의 AC로 판정하게 된다(앞 worker가 고쳤을 수 있다). 통과로 보지 않고 멈춘다.
+        executor._run_git = _git(start="{not json")
+        with patch.object(executor, "_invoke_until_unlimited") as invoke, \
+             patch.object(executor, "_record_progress"), pytest.raises(SystemExit) as exc:
+            executor._execute_single_step({"step": 2, "name": "ui"})
+        assert exc.value.code == 2 and not invoke.called
+        assert "index.json" in _step(phase_dir)["blocked_reason"]
 
     def test_edited_ac_is_restored_even_when_worker_reports_error(self, executor, phase_dir):
         # error 분기의 커밋이 고친 AC 파일을 담지 않도록 status와 관계없이 먼저 되돌린다.
@@ -1695,6 +1728,100 @@ class TestFixedAcAfterReviewFix:
         executor._run_claude = _fix_session(tmp_project, **{"src.txt": "old, fixed\n"})
         executor._fix_review_findings(_merged(blocking=1))
         assert "blocked_reason" not in json.loads(executor._index_file.read_text())
+
+    @staticmethod
+    def _edits_the_index(phase_dir, tmp_project, change, commit=None):
+        """수정 세션 대역: src.txt를 원래 AC가 실패하게 고치고, index.json의 step 2를 change로 고친 뒤 끝난다.
+        commit을 주면 그 git 함수로 스스로 커밋한다."""
+        def session(prompt):
+            (tmp_project / "src.txt").write_text("new\n")
+            index = json.loads((phase_dir / "index.json").read_text())
+            change(index["steps"][2])
+            (phase_dir / "index.json").write_text(json.dumps(index))
+            if commit:
+                commit("commit", "-q", "-am", "wip by the session itself")
+            return subprocess.CompletedProcess("claude", 0, "{}", "")
+        return MagicMock(side_effect=session)
+
+    @pytest.mark.parametrize("change", [lambda step: step.update(ac="true"), lambda step: step.pop("ac")],
+                             ids=["narrowed", "deleted"])
+    def test_fix_session_is_judged_by_the_ac_command_at_the_phase_start(self, executor, ac_repo, tmp_project,
+                                                                          phase_dir, change):
+        # 고정 AC 파일만 되돌리고 커맨드는 작업 폴더의 index.json에서 다시 읽으면, 세션이 커맨드를 좁히거나 지워
+        # 원래 AC가 실패하는 수정을 통과시킨다. 커맨드는 phase 시작 커밋(ac_base)의 것으로 판정한다.
+        executor._run_claude = self._edits_the_index(phase_dir, tmp_project, change)
+        with pytest.raises(SystemExit) as exc:
+            executor._fix_review_findings(_merged(blocking=1))
+        assert exc.value.code == 2
+        reason = _blocked_reason(executor)
+        assert "고정 AC 실패" in reason and f"sh {AC_SCRIPT} && sh {AC_UNLISTED}" in reason
+
+    def test_fix_session_cannot_move_the_phase_start_in_the_index(self, executor, ac_repo, tmp_project, phase_dir):
+        # 기준 커밋도 index.json에 적혀 있다. 세션이 커맨드를 고쳐 커밋하고 ac_base를 그 커밋으로 옮기면, 시작 커밋에서
+        # 읽어도 세션의 커맨드가 된다. 기준 커밋은 작업 폴더 밖(git 폴더)에 둔 것을 믿는다.
+        def moves_the_start(step):
+            step.update(ac="true")
+
+        session = self._edits_the_index(phase_dir, tmp_project, moves_the_start, commit=ac_repo)
+
+        def run(prompt):
+            session(prompt)
+            index = json.loads((phase_dir / "index.json").read_text())
+            index["ac_base"] = ac_repo("rev-parse", "HEAD")
+            (phase_dir / "index.json").write_text(json.dumps(index))
+            return subprocess.CompletedProcess("claude", 0, "{}", "")
+
+        executor._run_claude = MagicMock(side_effect=run)
+        with pytest.raises(SystemExit) as exc:
+            executor._fix_review_findings(_merged(blocking=1))
+        assert exc.value.code == 2 and "고정 AC 실패" in _blocked_reason(executor)
+
+    def test_rerun_is_judged_by_the_ac_command_at_the_phase_start(self, executor, ac_repo, tmp_project, phase_dir):
+        # 막힌 사이에 커밋된 index.json이 커맨드를 바꿨어도 다시 실행할 때 판정은 시작 커밋의 커맨드로 한다.
+        (executor._phase_dir / "review.json").write_text(json.dumps(_merged(blocking=1)))
+        (tmp_project / "src.txt").write_text("new\n")
+        index = json.loads((phase_dir / "index.json").read_text())
+        index["steps"][2]["ac"] = "true"
+        (phase_dir / "index.json").write_text(json.dumps(index))
+        ac_repo("commit", "-q", "-am", "loosen the ac command")
+        with patch.object(ex.review, "run_review") as run_review, pytest.raises(SystemExit) as exc:
+            executor._review_phase()
+        assert exc.value.code == 2 and not run_review.called
+        assert "고정 AC 실패" in _blocked_reason(executor)
+
+    def test_index_that_cannot_be_read_at_the_phase_start_stops_the_phase(self, executor, ac_repo, tmp_project,
+                                                                          phase_dir):
+        # 시작 커밋의 AC를 읽지 못했다고 지금 index.json의 커맨드로 판정하면, 세션이 고친 커맨드로 판정하게 된다.
+        (phase_dir / "index.json").write_text("{broken")
+        ac_repo("commit", "-q", "-am", "a phase definition git cannot read back")
+        broken = ac_repo("rev-parse", "HEAD")
+        ac_repo("revert", "--no-edit", broken)
+        index = json.loads((phase_dir / "index.json").read_text())
+        index["ac_base"] = broken
+        (phase_dir / "index.json").write_text(json.dumps(index))
+        (executor._phase_dir / "review.json").write_text(json.dumps(_merged(blocking=1)))
+        with patch.object(ex.review, "run_review") as run_review, patch.object(executor, "_run_ac") as run_ac, \
+             pytest.raises(SystemExit) as exc:
+            executor._review_phase()
+        assert exc.value.code == 2 and not run_review.called and not run_ac.called
+        assert broken[:7] in _blocked_reason(executor) and "index.json" in _blocked_reason(executor)
+
+    def test_phase_whose_definition_was_not_committed_at_its_start_stops_when_it_has_an_ac(self, executor, ac_repo,
+                                                                                         tmp_project, phase_dir):
+        # 시작 커밋에 index.json이 없으면 AC 커맨드는 처음부터 고정되지 않았다. 지금 index.json의 커맨드는 세션이 고쳤을 수 있다.
+        kept = phase_dir / "index.json"
+        text = kept.read_text()
+        ac_repo("rm", "-q", str(kept))
+        ac_repo("commit", "-q", "-m", "a start without the phase definition")
+        start = ac_repo("rev-parse", "HEAD")
+        kept.write_text(json.dumps({**json.loads(text), "ac_base": start}))
+        ac_repo("add", "-A")
+        ac_repo("commit", "-q", "-m", "the phase definition, committed after its start")
+        (executor._phase_dir / "review.json").write_text(json.dumps(_merged(blocking=1)))
+        with patch.object(ex.review, "run_review") as run_review, pytest.raises(SystemExit) as exc:
+            executor._review_phase()
+        assert exc.value.code == 2 and not run_review.called
+        assert "index.json을 커밋하고" in _blocked_reason(executor) and "ac_base" in _blocked_reason(executor)
 
     def test_every_fixed_ac_is_put_back_before_any_ac_runs(self, executor, ac_repo, tmp_project, phase_dir):
         # step 1의 AC는 step 2가 고정 파일로 등록한 기댓값을 읽는다. 되돌리기와 실행을 step마다 번갈아 하면 step 1의 AC가
