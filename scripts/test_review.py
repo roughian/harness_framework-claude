@@ -1591,6 +1591,50 @@ class TestStatusAndCache:
         assert rv.load_result(HEAD_SHA) is None and rv.load_result(later) is None
         assert not rv.PASSED_FILE.exists()
 
+    def test_review_of_a_given_commit_says_it_saw_committed_content_only(self, tmp_path):
+        self._review(tmp_path, [_finding(priority=0)])
+        assert json.loads((tmp_path / "r.json").read_text())["committed_only"] is True
+
+    @pytest.mark.parametrize("clean_at_start,clean_at_end,expected", [
+        (True, True, True),
+        (False, False, False),   # 커밋되지 않은 변경을 봤다
+        (False, True, False),    # 도는 동안 커밋했다: 리뷰어가 본 것은 시작 때 HEAD가 아니다
+        (True, False, False),    # 도는 동안 고쳤다: 리뷰어가 무엇을 봤는지 말할 수 없다
+    ])
+    def test_work_tree_review_says_whether_it_saw_committed_content_only(self, tmp_path, monkeypatch, clean_at_start,
+                                                                         clean_at_end, expected):
+        # pre-push 게이트는 막힌 직전 결과의 head부터의 수정만 검증한다. 커밋되지 않은 변경이 섞인 리뷰를 이어받으면
+        # 그 변경에 가려진 커밋의 결함을 어느 리뷰도 보지 않는다. 결과에 무엇을 봤는지 남겨 게이트가 가릴 수 있게 한다.
+        states = iter([clean_at_start])
+        monkeypatch.setattr(rv, "is_worktree_clean", lambda: next(states, clean_at_end))
+        merged = self._review(tmp_path, [_finding(priority=0)], head=None)
+        assert merged["committed_only"] is expected
+        assert json.loads((tmp_path / "r.json").read_text())["committed_only"] is expected
+
+    @pytest.mark.parametrize("previous_mark", [{"committed_only": False}, {}])
+    def test_verify_review_does_not_vouch_for_a_first_review_that_saw_uncommitted_changes(self, tmp_path, previous_mark):
+        # 검증 리뷰는 이전 head부터의 수정만 본다. 첫 리뷰가 커밋되지 않은 변경을 봤으면(또는 그것을 남기지 않은 옛 결과면)
+        # 이번 리뷰가 커밋만 봤어도 그 사슬 전체는 커밋만 본 것이 아니다.
+        merged = rv.merge({"codex": _result([_finding(priority=1, title="race in cache")], score=40)}, failed={})
+        previous = {"base": "main", "base_commit": "1" * 40, "head": "a" * 40, **merged, **previous_mark}
+        work = tmp_path / "w"
+        work.mkdir()
+        runner, _ = _writer(work, {"codex": {**_result(), "resolved": []}})
+        with patch.object(rv, "run_local", side_effect=runner):
+            again = rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work, head=HEAD_SHA,
+                                  previous=previous)
+        assert again["committed_only"] is False
+
+    def test_verify_review_of_a_committed_first_review_saw_committed_content_only(self, tmp_path):
+        self._review(tmp_path, [_finding(priority=0)])
+        previous = json.loads((tmp_path / "r.json").read_text())
+        work = tmp_path / "w"
+        runner, _ = _writer(work, {"codex": {**_result(), "resolved": [1]}})
+        with patch.object(rv, "run_local", side_effect=runner):
+            again = rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work, head=HEAD_SHA,
+                                  previous=previous)
+        assert again["committed_only"] is True
+
     def test_own_work_dir_is_removed(self, tmp_path):
         def runner(commands, timeout_sec):
             for name, command in commands.items():

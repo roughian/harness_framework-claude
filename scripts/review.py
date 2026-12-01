@@ -887,8 +887,15 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
         raise ReviewError(f"모든 리뷰어 실패: {failed}", usage=usage)
 
     round_no = previous.get("round", 0) + 1 if previous else 0
+    # 작업 트리를 본 리뷰는 시작할 때도 끝날 때도 트리가 깨끗하고 그 사이 HEAD가 그대로였을 때만 그 커밋을 본 것이다
+    # (끝에만 보면 도는 동안 커밋된 변경이 시작 때 HEAD의 결과로 남는다).
+    is_committed = bool(head) or (is_commit_at_start and is_worktree_clean() and resolve_commit("HEAD") == reviewed_head)
+    # 결과에 커밋된 내용만 봤는지 남긴다. pre-push 게이트는 막힌 직전 결과를 이어받아 그 head부터의 수정만 검증하는데,
+    # 커밋되지 않은 변경이 섞인 리뷰를 이어받으면 그 변경에 가려졌던 커밋의 결함을 어느 리뷰도 보지 않는다.
+    # 검증 리뷰는 이전 head부터만 보므로, 이전 리뷰가 커밋만 봤다고 남긴 경우에만 이 값을 이어 참으로 둔다.
+    committed_only = is_committed and (not previous or previous.get("committed_only") is True)
     merged = {"base": base, "base_commit": base_commit, "head": reviewed_head, "mode": mode, "round": round_no,
-              "duration_sec": duration, **merge(results, failed, usage)}
+              "duration_sec": duration, "committed_only": committed_only, **merge(results, failed, usage)}
     if previous:
         merged = carry_unresolved(merged, previous, results)
         if previous["risk"]["score"] > merged["risk"]["score"]:
@@ -899,9 +906,8 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
     if head:
         # 커밋을 준 리뷰는 `기준...head`를 본다: 둘이 갈라진 커밋부터다.
         keep_result(merged, _range_start(base_commit, reviewed_head), reviewed_head)
-    elif is_commit_at_start and is_worktree_clean() and resolve_commit("HEAD") == reviewed_head:
-        # 작업 트리를 본 리뷰는 `git diff <기준>`을 본다. 시작할 때도 끝날 때도 트리가 깨끗하고 그 사이 HEAD가 그대로였으면
-        # 그 커밋을 본 것이다(끝에만 보면 도는 동안 커밋된 변경이 시작 때 HEAD의 결과로 남는다).
+    elif is_committed:
+        # 작업 트리를 본 리뷰는 `git diff <기준>`을 본다. 위에서 그 커밋을 본 것임을 확인했다(is_committed).
         if is_ancestor(base_commit, reviewed_head):
             keep_result(merged, base_commit, reviewed_head)
         elif merged["blocking"]:

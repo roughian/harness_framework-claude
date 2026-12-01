@@ -99,7 +99,7 @@ def test_annotated_tag_is_resolved_to_its_commit():
 
 def test_repush_after_block_runs_verify_review():
     # 같은 범위에서 막힌 직전 결과가 있으면 전체 대신 그 지적과 수정분만 검증한다.
-    gate.review.DEFAULT_OUT.write_text(json.dumps({"base": REMOTE, "head": "9" * 40, "blocking": 2}))
+    gate.review.DEFAULT_OUT.write_text(json.dumps({"base": REMOTE, "head": "9" * 40, "blocking": 2, "committed_only": True}))
     _, (review,) = _push(f"refs/heads/x {LOCAL} refs/heads/x {REMOTE}\n")
     previous = Path(review[review.index("--previous") + 1])
     assert json.loads(previous.read_text())["blocking"] == 2
@@ -109,7 +109,7 @@ def test_repush_after_a_review_run_by_hand_on_a_branch_name_runs_verify_review()
     # 손으로 돌린 첫 리뷰(review.py --base main)는 base에 브랜치 이름이 남는다. 그때 가리킨 커밋(base_commit)이 push 범위의
     # 시작과 같으면 같은 범위다. 이름과 SHA를 글자로만 견주면 막힌 지적을 두고 전체를 처음부터 다시 리뷰한다.
     gate.review.DEFAULT_OUT.write_text(json.dumps(
-        {"base": "main", "base_commit": REMOTE, "head": "9" * 40, "blocking": 2}))
+        {"base": "main", "base_commit": REMOTE, "head": "9" * 40, "blocking": 2, "committed_only": True}))
     _, (review,) = _push(f"refs/heads/x {LOCAL} refs/heads/x {REMOTE}\n")
     assert "--previous" in review
 
@@ -117,7 +117,7 @@ def test_repush_after_a_review_run_by_hand_on_a_branch_name_runs_verify_review()
 def test_review_by_hand_on_a_base_that_has_moved_is_not_the_same_range():
     # 이름은 같아도 그때 가리킨 커밋이 push 범위의 시작과 다르면 다른 범위다.
     gate.review.DEFAULT_OUT.write_text(json.dumps(
-        {"base": "main", "base_commit": "d" * 40, "head": "9" * 40, "blocking": 2}))
+        {"base": "main", "base_commit": "d" * 40, "head": "9" * 40, "blocking": 2, "committed_only": True}))
     _, (review,) = _push(f"refs/heads/x {LOCAL} refs/heads/x {REMOTE}\n")
     assert "--previous" not in review
 
@@ -125,16 +125,26 @@ def test_review_by_hand_on_a_base_that_has_moved_is_not_the_same_range():
 def test_blocked_review_that_kept_only_a_branch_name_is_not_continued():
     # 이름만 남은 결과는 그 이름이 첫 리뷰 때 가리킨 커밋을 알 수 없다. 이어받지 않고 처음부터 리뷰한다
     # (review.py도 그런 결과로는 검증 리뷰를 돌리지 않는다).
-    gate.review.DEFAULT_OUT.write_text(json.dumps({"base": "main", "head": "9" * 40, "blocking": 2}))
+    gate.review.DEFAULT_OUT.write_text(json.dumps({"base": "main", "head": "9" * 40, "blocking": 2, "committed_only": True}))
     with patch("subprocess.run", side_effect=_fake_run()[0]):
         assert gate._previous_review("main", LOCAL) is None
+
+
+@pytest.mark.parametrize("mark", [{"committed_only": False}, {}])
+def test_blocked_review_that_saw_uncommitted_changes_is_not_continued(mark):
+    # 손으로 돌린 리뷰가 커밋되지 않은 변경까지 봤다. 그 변경을 버리고 같은 커밋을 push할 때 이어받으면 검증 범위가
+    # head..head라, 그 변경에 가려졌던 커밋의 결함을 어느 리뷰도 보지 않는다. 그것을 남기지 않은 옛 결과도 믿지 않는다.
+    gate.review.DEFAULT_OUT.write_text(json.dumps({"base": REMOTE, "head": LOCAL, "blocking": 2, **mark}))
+    _, (review,) = _push(f"refs/heads/x {LOCAL} refs/heads/x {REMOTE}\n")
+    assert "--previous" not in review
 
 
 def _blocked_previous(round_no):
     finding = {"priority": 1, "confirmed": True, "pre_existing": False, "file": "a.py", "line_start": 3,
                "title": "race in cache"}
     gate.review.DEFAULT_OUT.write_text(json.dumps(
-        {"base": REMOTE, "head": "9" * 40, "blocking": 1, "round": round_no, "findings": [finding]}))
+        {"base": REMOTE, "head": "9" * 40, "blocking": 1, "round": round_no, "findings": [finding],
+         "committed_only": True}))
 
 
 def test_verify_review_runs_until_round_limit():
@@ -155,7 +165,7 @@ def test_after_round_limit_blocks_without_reviewing_and_hands_to_human(capsys):
 
 
 def test_previous_review_for_other_range_is_ignored():
-    gate.review.DEFAULT_OUT.write_text(json.dumps({"base": "d" * 40, "head": "9" * 40, "blocking": 2}))
+    gate.review.DEFAULT_OUT.write_text(json.dumps({"base": "d" * 40, "head": "9" * 40, "blocking": 2, "committed_only": True}))
     _, (review,) = _push(f"refs/heads/x {LOCAL} refs/heads/x {REMOTE}\n")
     assert "--previous" not in review
 
