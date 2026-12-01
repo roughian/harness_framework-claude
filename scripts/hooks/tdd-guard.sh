@@ -203,18 +203,21 @@ case "$NAME" in
     # path를 적지 않은 표는 tests/<name>.rs 나 tests/<name>/main.rs 다. 다른 표([[bench]]·[[example]]·[[bin]]·[lib])의 path는 테스트가 아니다.
     # 프로젝트 밖을 가리키는 경로(절대 경로, 프로젝트를 벗어나는 ..)는 세지 않는다.
     declared_rust_test_exists() {
-      local declared folder
+      local declared folder real_root
       while IFS= read -r declared; do
         case "$declared" in
           /*) continue ;;
           *.rs) ;;
           *) continue ;;
         esac
-        [ -f "$1/$declared" ] || continue
-        # 여러 crate가 함께 쓰는 테스트는 crate 밖(../shared/api.rs)에 있을 수 있다. 풀어 쓴 자리가 프로젝트 안이면 센다.
-        folder=$(cd "$1/$(dirname "$declared")" 2>/dev/null && pwd) || continue
+        # 파일 자체가 링크면 실제 내용은 다른 곳에 있다. 세지 않는다.
+        [ -f "$1/$declared" ] && [ ! -L "$1/$declared" ] || continue
+        # 여러 crate가 함께 쓰는 테스트는 crate 밖(../shared/api.rs)에 있을 수 있다. 실제 자리가 프로젝트 안이면 센다.
+        # 링크를 푼 경로끼리 견준다. 저장소 안의 폴더 이름이 밖을 가리키는 링크일 수 있다.
+        folder=$(cd "$1/$(dirname "$declared")" 2>/dev/null && pwd -P) || continue
+        real_root=$(cd "$PROJECT_ROOT" 2>/dev/null && pwd -P) || continue
         case "$folder/" in
-          "$PROJECT_ROOT"/*) return 0 ;;
+          "$real_root"/*) return 0 ;;
         esac
       done <<DECLARED
 $(awk '

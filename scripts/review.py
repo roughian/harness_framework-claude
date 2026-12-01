@@ -679,7 +679,32 @@ def is_passed(base: str, head: str) -> bool:
     patch_ids = {parts[2] for parts in records if len(parts) == 3}
     if not patch_ids or _is_blocked(head):
         return False
-    return range_patch_id(base, head) in patch_ids
+    patch_id = range_patch_id(base, head)
+    # 막힌 것으로 남은 변경 내용은 다른 커밋의 통과 기록으로 통과하지 못한다(차단된 커밋을 다시 rebase한 경우).
+    return patch_id in patch_ids and patch_id not in _blocked_patch_ids()
+
+
+def _blocked_file() -> Path:
+    """차단으로 끝난 변경 내용(patch-id) 목록. 통과 기록 파일 옆에 두고 같은 잠금 아래에서 고친다."""
+    return PASSED_FILE.with_name(PASSED_FILE.name + ".blocked")
+
+
+def _blocked_patch_ids() -> set:
+    path = _blocked_file()
+    return set(path.read_text().split()) if path.exists() else set()
+
+
+def _set_blocked(patch_id: str, is_blocked: bool) -> None:
+    """patch_id를 막힌 목록에 넣거나 뺀다. 잠금을 쥔 쪽이 부른다. 파일은 통째로 바꿔치기한다(읽는 쪽은 잠그지 않는다)."""
+    if not patch_id:
+        return
+    blocked = _blocked_patch_ids()
+    if (patch_id in blocked) == is_blocked:
+        return
+    blocked = blocked | {patch_id} if is_blocked else blocked - {patch_id}
+    tmp = _blocked_file().with_name(_blocked_file().name + ".tmp")
+    tmp.write_text("".join(f"{line}\n" for line in sorted(blocked)))
+    os.replace(tmp, _blocked_file())
 
 
 def _is_blocked(head: str) -> bool:
@@ -748,7 +773,7 @@ def record_passed(base: str, head: str):
         _add_record(base, head, patch_id)
 
 
-def keep_result(result: dict, range_start: str, head: str) -> None:
+def keep_result(result: dict, range_start: str, head: str, *, diverged_from: str = "") -> None:
     """result를 head의 리뷰 결과로 보관하고 통과 기록을 그 결과에 맞춘다. 차단 지적이 0건이면 range_start..head를
     통과로 남기고, 아니면 head의 통과 기록을 지운다(차단 건수가 없는 결과도 통과로 치지 않는다).
     통과했던 커밋을 다시 리뷰해 차단으로 끝났으면 예전 통과는 더는 그 커밋의 결과가 아니다. 남겨 두면 통과 기록만 보는 쪽
@@ -763,8 +788,14 @@ def keep_result(result: dict, range_start: str, head: str) -> None:
     차단 결과는 기록부터 지운 뒤에 보관하고, 통과 결과는 보관한 뒤에 기록한다.
 
     range_start가 비었으면(범위의 시작을 모름) 통과는 기록하지 않는다. 어디서부터 봤는지 모르는 통과를 남기면 리뷰가
-    보지 않은 범위까지 통과가 된다. 차단일 때는 head가 같은 줄만 지운다."""
+    보지 않은 범위까지 통과가 된다. 차단일 때는 head가 같은 줄만 지운다.
+
+    diverged_from: 범위를 모르는 차단 결과에서, 기준과 head가 갈라진 커밋. 그곳부터의 변경 내용(patch-id)을 막힌 것으로
+    남긴다. 같은 내용의 옛 통과 기록은 그 커밋 자신의 통과라 지우지 않는다. 대신 막힌 내용은 다른 커밋의 기록으로
+    통과하지 못하게 한다(is_passed). 지우지 않으면 막힌 커밋을 다시 rebase했을 때 새 커밋에는 보관된 결과가 없어
+    옛 기록으로 통과한다. 그 내용이 리뷰를 통과하면 막힌 표시를 지운다."""
     patch_id = range_patch_id(range_start, head) if range_start else ""
+    blocked_patch_id = patch_id or (range_patch_id(diverged_from, head) if diverged_from else "")
     # 어디서부터 본 결과인지를 결과에 함께 남긴다. 읽는 쪽(run_phases의 merge)이 기준 커밋에서 다시 셈하면, 기준이 head의
     # 조상이 아닌 리뷰에서 실제로 본 것보다 넓은 범위를 본 것으로 읽는다.
     result = {**result, **({"range_start": range_start} if range_start else {})}
@@ -773,7 +804,9 @@ def keep_result(result: dict, range_start: str, head: str) -> None:
             archive_result(result, head)
             if range_start:
                 _add_record(range_start, head, patch_id)
+                _set_blocked(patch_id, False)
         else:
+            _set_blocked(blocked_patch_id, True)
             _drop_records(head, patch_id)
             archive_result(result, head)
 
@@ -909,7 +942,7 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
         # 리뷰 없이 지난다. 통과는 남기지 않아 커밋 전체를 보는 리뷰를 다시 거치게 한다. 차단은 범위 없이 보관해
         # 이 커밋의 예전 통과를 지운다.
         if merged["blocking"]:
-            keep_result(merged, "", reviewed_head)
+            keep_result(merged, "", reviewed_head, diverged_from=_range_start(base_commit, reviewed_head))
     elif head:
         # 커밋을 준 리뷰는 `기준...head`를 본다: 둘이 갈라진 커밋부터다.
         keep_result(merged, _range_start(base_commit, reviewed_head), reviewed_head)
@@ -921,7 +954,7 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
             # 기준이 HEAD의 조상이 아니면 '기준..HEAD' 범위의 리뷰가 아니다. 리뷰어는 기준의 내용과 견준 차이를 봤고,
             # 둘이 갈라진 곳부터를 통과로 남기면 보지 않은 변경(기준에도 똑같이 든 변경)까지 통과가 된다. 그래서 통과는
             # 남기지 않는다. 차단은 다르다: 범위는 몰라도 이 커밋에서 고칠 것이 나왔으므로 결과를 보관하고 예전 통과를 지운다.
-            keep_result(merged, "", reviewed_head)
+            keep_result(merged, "", reviewed_head, diverged_from=_range_start(base_commit, reviewed_head))
     return merged
 
 

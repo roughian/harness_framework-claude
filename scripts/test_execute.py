@@ -600,7 +600,7 @@ def _merged(blocking=0, level="low", score=10):
          "line_start": 3, "line_end": 4, "pre_existing": False, "found_by": ["claude"]}
     ] * blocking
     return {
-        "base": "main", "base_commit": "b" * 40, "reviewers": ["claude", "codex"], "failed": {},
+        "base": "main", "base_commit": "b" * 40, "reviewers": ["claude", "codex"], "failed": {}, "committed_only": True,
         "verdict": "patch is incorrect" if blocking else "patch is correct",
         "risk": {"score": score, "level": level, "axes": {}},
         "blocking": blocking, "findings": findings, "summaries": {}, "head": "h" * 40,
@@ -856,6 +856,17 @@ class TestVerifyReview:
         assert ex.review.is_passed("abc1234", "abc1234")
         # PR 단계가 다시 리뷰하지 않도록 최종 커밋에 결과를 남긴다.
         assert ex.review.load_result("abc1234")["blocking"] == 0
+
+    @pytest.mark.parametrize("mark", [{"committed_only": False}, None])
+    def test_finalize_records_no_pass_for_a_review_chain_that_began_on_uncommitted_changes(self, executor, git_log,
+                                                                                             mark, capsys):
+        # 검증 리뷰는 수정분만 본다. 첫 리뷰가 커밋되지 않은 변경을 봤으면(또는 그것을 남기지 않은 옛 결과면) 차단 0건이어도
+        # 커밋 전체를 본 리뷰가 없다. 통과로 남기면 --watch가 그 phase를 합치고 pre-push가 리뷰를 건너뛴다.
+        result = _merged()
+        del result["committed_only"]
+        executor._finalize({**result, **(mark or {})})
+        assert not ex.review.PASSED_FILE.exists() and ex.review.load_result("abc1234") is None
+        assert "커밋되지 않은 변경" in capsys.readouterr().out
 
     def test_finalize_records_no_pass_when_the_review_base_is_no_ancestor_of_the_phase(self, executor, git_log):
         # execute.py의 리뷰는 작업 폴더를 기준 커밋과 견준다. 기준이 이 브랜치의 조상이 아니면(기준 브랜치가 따로 나아갔다)

@@ -1653,6 +1653,8 @@ class TestStatusAndCache:
                                   previous=previous)
         assert again["blocking"] == 1
         assert [call.args[1:] for call in keep.call_args_list] == [("", HEAD_SHA)]
+        # 범위는 모르지만 갈라진 곳은 안다. 그곳부터의 변경 내용을 막힌 것으로 남긴다.
+        assert keep.call_args.kwargs["diverged_from"]
 
     def test_verify_review_of_a_committed_first_review_saw_committed_content_only(self, tmp_path):
         self._review(tmp_path, [_finding(priority=0)])
@@ -1784,6 +1786,29 @@ class TestPassedSurvivesRebase:
         assert not rv.is_passed(new_base, rebased)
         # 옛 커밋 자신의 통과는 그대로다. 막힌 것은 이 커밋의 결과다.
         assert rv.is_passed(base, feature)
+
+    def test_blocked_change_does_not_pass_again_on_the_old_record_after_another_rebase(self, tmp_path, monkeypatch):
+        # 막힌 커밋을 한 번 더 rebase하면 새 커밋에는 보관된 결과가 없다. 같은 diff의 옛 통과 기록만 보면 다시 통과가 된다.
+        # 차단으로 끝난 리뷰가 갈라진 곳부터의 변경 내용(patch-id)을 막힌 것으로 남겨, 그 내용은 다른 커밋의 기록으로 통과하지 못한다.
+        git = self._repo(tmp_path, monkeypatch)
+        base = git("rev-parse", "HEAD")
+        feature = self._commit(git, tmp_path, "f.py", "x = 1\n")
+        rv.record_passed(base, feature)
+        git("checkout", "-q", "-b", "other", base)
+        new_base = self._commit(git, tmp_path, "unrelated.py", "y = 2\n")
+        rebased = self._commit(git, tmp_path, "f.py", "x = 1\n")
+        rv.keep_result({"blocking": 1}, "", rebased, diverged_from=new_base)
+        git("checkout", "-q", "-b", "again", base)
+        newer_base = self._commit(git, tmp_path, "more.py", "z = 3\n")
+        rebased_again = self._commit(git, tmp_path, "f.py", "x = 1\n")
+        assert not rv.is_passed(newer_base, rebased_again)
+        # 옛 커밋 자신의 통과는 그대로다.
+        assert rv.is_passed(base, feature)
+        # 그 내용이 리뷰를 통과하면 막힌 표시도 풀린다.
+        rv.keep_result({"blocking": 0}, newer_base, rebased_again)
+        git("checkout", "-q", "-b", "third", base)
+        third_base = self._commit(git, tmp_path, "third.py", "w = 4\n")
+        assert rv.is_passed(third_base, self._commit(git, tmp_path, "f.py", "x = 1\n"))
 
     def test_commit_that_passes_after_being_blocked_is_passed_again(self, tmp_path, monkeypatch):
         git = self._repo(tmp_path, monkeypatch)

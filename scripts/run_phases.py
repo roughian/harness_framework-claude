@@ -352,7 +352,8 @@ def merge_phase(root: Path, name: str, worktree: Path, target: str,
     못 합칠 때는 이 폴더에 있던 것(커밋하지 않은 변경, 사람이 하던 merge)을 건드리지 않는다."""
     head = reviewed_tip(root, name, target)
     if not head:
-        return (f"리뷰를 통과한 기록이 없다(리뷰 없이 돌았거나, 차단 지적이 남았거나, 통과 뒤에 커밋이 더 붙었다). "
+        return (f"리뷰를 통과한 기록이 없다(리뷰 없이 돌았거나, 차단 지적이 남았거나, 통과 뒤에 커밋이 더 붙었거나, "
+                "커밋되지 않은 변경을 본 리뷰에서 이어진 리뷰다 — 이때는 run.log에 안내가 있다). "
                 f"{worktree}/phases/{name}/review.json을 확인하고 사람이 정한다")
     # 합치려는 범위는 start..head다.
     start = _git_out(root, "merge-base", target, head)

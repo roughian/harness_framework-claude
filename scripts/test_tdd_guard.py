@@ -334,6 +334,21 @@ def test_rust_declared_test_shared_with_other_crates_in_the_project_counts(proje
     assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
 
 
+@pytest.mark.parametrize("link", ["folder", "file"])
+def test_rust_declared_test_reached_through_a_link_out_of_the_project_does_not_count(project, crate, link):
+    # 저장소 안의 이름이 링크면 실제 파일은 밖에 있다(이웃 체크아웃 등). 이 저장소가 지키는 테스트가 아니다.
+    outside = project.parent / "neighbour"
+    outside.mkdir()
+    (outside / "api.rs").write_text("// x\n")
+    if link == "folder":
+        (project / "crates" / "shared").symlink_to(outside)
+    else:
+        (project / "crates" / "shared").mkdir()
+        (project / "crates" / "shared" / "api.rs").symlink_to(outside / "api.rs")
+    _manifest(project, crate, '[[test]]\nname = "api"\npath = "../shared/api.rs"\n')
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+
+
 @pytest.mark.parametrize("path", ["../../../outside/api.rs", "/etc/api.rs"])
 def test_rust_declared_test_path_cannot_point_outside_the_project(project, crate, path):
     # 프로젝트 밖의 파일은 이 저장소가 지키는 테스트가 아니다.
