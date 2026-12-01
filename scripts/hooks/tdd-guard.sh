@@ -199,25 +199,43 @@ case "$NAME" in
     # 테스트 모듈 표시: 모듈에 붙이는 #[cfg(test)]와 파일 전체에 거는 #![cfg(test)]
     TEST_MARK='#!?\[cfg\(test\)\]'
 
+    # real_file <경로>: 링크를 모두 푼 실제 경로. 폴더는 `cd -P`로 실제 자리를 따라가고(글자로 `..`를 먼저 지우지 않는다),
+    # 파일이 링크면 그 대상을 같은 방법으로 다시 푼다. 풀 수 없거나 링크가 돌고 돌면 실패.
+    real_file() {
+      local path="$1" folder target hops=0
+      while :; do
+        folder=$(cd -P "$(dirname "$path")" 2>/dev/null && pwd -P) || return 1
+        path="${folder%/}/$(basename "$path")"
+        [ -L "$path" ] || break
+        hops=$((hops + 1))
+        [ "$hops" -le 20 ] || return 1
+        target=$(readlink "$path") || return 1
+        case "$target" in
+          /*) path="$target" ;;
+          *) path="${folder%/}/$target" ;;
+        esac
+      done
+      printf '%s' "$path"
+    }
+
     # declared_rust_test_exists <crate 폴더>: Cargo.toml의 [[test]] 표가 가리키는 .rs 파일 가운데 실제로 있는 것이 있으면 성공.
     # path를 적지 않은 표는 tests/<name>.rs 나 tests/<name>/main.rs 다. 다른 표([[bench]]·[[example]]·[[bin]]·[lib])의 path는 테스트가 아니다.
     # 프로젝트 밖을 가리키는 경로(절대 경로, 프로젝트를 벗어나는 ..)는 세지 않는다.
     declared_rust_test_exists() {
-      local declared folder real_root
+      local declared real real_root
       while IFS= read -r declared; do
         case "$declared" in
           /*) continue ;;
           *.rs) ;;
           *) continue ;;
         esac
-        # 파일 자체가 링크면 실제 내용은 다른 곳에 있다. 세지 않는다.
-        [ -f "$1/$declared" ] && [ ! -L "$1/$declared" ] || continue
-        # 여러 crate가 함께 쓰는 테스트는 crate 밖(../shared/api.rs)에 있을 수 있다. 실제 자리가 프로젝트 안이면 센다.
-        # 링크를 푼 경로끼리 견준다. 저장소 안의 폴더 이름이 밖을 가리키는 링크일 수 있다.
-        folder=$(cd "$1/$(dirname "$declared")" 2>/dev/null && pwd -P) || continue
-        real_root=$(cd "$PROJECT_ROOT" 2>/dev/null && pwd -P) || continue
-        case "$folder/" in
-          "$real_root"/*) return 0 ;;
+        # 여러 crate가 함께 쓰는 테스트는 crate 밖(../shared/api.rs)에 있을 수 있고, 링크일 수도 있다.
+        # 링크를 모두 푼 실제 파일이 프로젝트 안의 일반 파일이면 센다. 글자로 본 경로는 믿지 않는다:
+        # 저장소 안의 이름이 밖을 가리키는 링크일 수 있고, 링크 뒤의 `..`는 링크 대상의 위로 간다.
+        real=$(real_file "$1/$declared") || continue
+        real_root=$(cd -P "$PROJECT_ROOT" 2>/dev/null && pwd -P) || continue
+        case "$real" in
+          "$real_root"/*) [ -f "$real" ] && return 0 ;;
         esac
       done <<DECLARED
 $(awk '

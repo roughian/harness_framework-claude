@@ -1172,7 +1172,7 @@ class StepExecutor:
             if review_result.get("committed_only") is not True:
                 # 검증 리뷰는 수정분만 본다. 첫 리뷰가 커밋되지 않은 변경을 본 사슬이면 커밋 전체를 본 리뷰가 없다.
                 print("  ! 이 리뷰는 커밋되지 않은 변경을 본 리뷰에서 이어진 것이라 통과 기록을 남기지 않습니다. "
-                      f"phases/{self._phase_name}/review.json을 지우고 다시 실행해 커밋 전체를 리뷰해야 통과로 남습니다"
+                      "작업 폴더에 커밋되지 않은 변경이 없는 상태에서 이 phase를 다시 실행해 커밋 전체를 리뷰해야 통과로 남습니다"
                       "(--watch는 이 phase를 합치지 않습니다).")
             elif self._run_git("merge-base", "--is-ancestor", base, head).returncode != 0:
                 print("  ! 리뷰 기준이 이 브랜치의 조상이 아니어서 통과 기록을 남기지 않습니다. "

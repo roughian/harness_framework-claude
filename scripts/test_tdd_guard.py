@@ -349,6 +349,32 @@ def test_rust_declared_test_reached_through_a_link_out_of_the_project_does_not_c
     assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
 
 
+def test_rust_declared_test_behind_a_link_then_dots_is_judged_where_it_really_is(project, crate):
+    # crates/far 가 밖의 깊은 폴더를 가리키면 crates/far/../api.rs 는 글자로는 crates/api.rs 지만 실제로는 밖의 파일이다.
+    outside = project.parent / "neighbour"
+    (outside / "deep").mkdir(parents=True)
+    (outside / "api.rs").write_text("// x\n")
+    (project / "crates" / "far").symlink_to(outside / "deep")
+    _touch(project, "crates/keep.txt")
+    _manifest(project, crate, '[[test]]\nname = "api"\npath = "../far/../api.rs"\n')
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+
+
+def test_rust_declared_test_linked_to_a_file_inside_the_project_counts(project, crate):
+    _touch(project, "shared/tests/api.rs")
+    (project / crate / "integration").mkdir()
+    (project / crate / "integration" / "api.rs").symlink_to(project / "shared" / "tests" / "api.rs")
+    _manifest(project, crate, '[[test]]\nname = "api"\npath = "integration/api.rs"\n')
+    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
+
+
+def test_rust_declared_test_link_that_goes_in_circles_does_not_count(project, crate):
+    (project / crate / "integration").mkdir()
+    (project / crate / "integration" / "api.rs").symlink_to("api.rs")
+    _manifest(project, crate, '[[test]]\nname = "api"\npath = "integration/api.rs"\n')
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+
+
 @pytest.mark.parametrize("path", ["../../../outside/api.rs", "/etc/api.rs"])
 def test_rust_declared_test_path_cannot_point_outside_the_project(project, crate, path):
     # 프로젝트 밖의 파일은 이 저장소가 지키는 테스트가 아니다.

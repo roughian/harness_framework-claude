@@ -866,7 +866,10 @@ class TestVerifyReview:
         del result["committed_only"]
         executor._finalize({**result, **(mark or {})})
         assert not ex.review.PASSED_FILE.exists() and ex.review.load_result("abc1234") is None
-        assert "커밋되지 않은 변경" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "커밋되지 않은 변경" in out
+        # review.json은 이미 커밋돼 있다. 지우라고 하면 그 삭제가 다시 '커밋되지 않은 변경'이 된다.
+        assert "지우" not in out and "다시 실행" in out
 
     def test_finalize_records_no_pass_when_the_review_base_is_no_ancestor_of_the_phase(self, executor, git_log):
         # execute.py의 리뷰는 작업 폴더를 기준 커밋과 견준다. 기준이 이 브랜치의 조상이 아니면(기준 브랜치가 따로 나아갔다)
