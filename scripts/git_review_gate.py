@@ -70,6 +70,11 @@ def _previous_review(base: str, head: str):
     # 검증 리뷰를 돌리지 않는다(그 이름이 첫 리뷰 때 가리킨 커밋을 알 수 없다). 처음부터 리뷰한다.
     if not review.has_base_commit(previous):
         return None
+    # 커밋되지 않은 변경까지 본 리뷰는 이어받지 않는다. 검증 리뷰는 그 head부터의 수정만 보므로, 그 변경을 버리고 같은
+    # 커밋을 push하면 범위가 head..head가 되어 그 변경에 가려졌던 커밋의 결함을 어느 리뷰도 보지 않는다.
+    # 그것을 남기기 전의 옛 결과(committed_only 없음)도 커밋만 봤는지 알 수 없어 믿지 않는다. 처음부터 리뷰한다.
+    if previous.get("committed_only") is not True:
+        return None
     # 손으로 돌린 첫 리뷰는 base에 브랜치 이름이 남는다. 그때 가리킨 커밋(base_commit)으로도 같은 범위인지 본다.
     is_same_range = base in (previous.get("base_commit"), previous.get("base")) and previous.get("head")
     if previous.get("blocking") and is_same_range and review.is_ancestor(previous["head"], head):
