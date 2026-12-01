@@ -203,6 +203,64 @@ class TestUncommittedPhaseFiles:
         assert rp.uncommitted_phase_files(repo, "a") == ["phases/a/step0.md"]
         assert rp.uncommitted_phase_files(repo, "b") == []
 
+    @staticmethod
+    def _with_fixed_ac(repo, ac_files=("tests/ac/test_a.py",), settings=None):
+        """phase a의 step이 ac_files를 고정 AC로 적었고, 그 파일과 설정까지 모두 커밋했다."""
+        (repo / "phases" / "a" / "index.json").write_text(json.dumps(
+            {"phase": "a", "steps": [{"step": 0, "name": "s", "ac_files": list(ac_files)}]}))
+        for rel in ac_files:
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text("def test_a():\n    assert True\n")
+        if settings is not None:
+            (repo / "harness.config.json").write_text(json.dumps(settings))
+        _git(repo, "add", "-A")
+        _commit(repo, "phases")
+
+    @pytest.mark.parametrize("staged", [False, True])
+    def test_uncommitted_assertion_in_a_fixed_acceptance_test_is_reported(self, repo, staged):
+        # worktree는 커밋된 AC를 받는다. 커밋하지 않은 새 단언은 돌지 않은 채 phase가 통과하고 사람 없이 합쳐진다.
+        self._with_fixed_ac(repo)
+        (repo / "tests" / "ac" / "test_a.py").write_text("def test_a():\n    assert answer() == 42\n")
+        if staged:
+            _git(repo, "add", "-A")
+        assert rp.uncommitted_phase_files(repo, "a") == ["tests/ac/test_a.py"]
+        assert rp.uncommitted_phase_files(repo, "b") == []
+
+    def test_new_file_under_a_fixed_folder_in_the_settings_is_reported(self, repo):
+        # AC 커맨드는 ac_files에 적지 않은 파일도 돌린다. 설정의 fixed_ac_paths 아래 새 파일은 모든 phase의 고정 AC다.
+        self._with_fixed_ac(repo, settings={"fixed_ac_paths": ["tests/shared/"]})
+        (repo / "tests" / "shared").mkdir(parents=True)
+        (repo / "tests" / "shared" / "test_new.py").write_text("def test_new():\n    assert False\n")
+        for name in ("a", "b"):
+            assert rp.uncommitted_phase_files(repo, name) == ["tests/shared/test_new.py"]
+
+    def test_fixed_folder_named_only_in_the_uncommitted_settings_is_also_checked(self, repo):
+        # 설정을 고치던 중이어도 사람이 지키려는 폴더다. 커밋된 설정만 보면 그 폴더의 커밋하지 않은 AC를 놓친다.
+        self._with_fixed_ac(repo, settings={})
+        (repo / "tests" / "shared").mkdir(parents=True)
+        (repo / "tests" / "shared" / "test_new.py").write_text("def test_new():\n    assert False\n")
+        (repo / "harness.config.json").write_text(json.dumps({"fixed_ac_paths": ["tests/shared/"]}))
+        assert "tests/shared/test_new.py" in rp.uncommitted_phase_files(repo, "b")
+
+    def test_fixed_acceptance_test_git_cannot_check_is_not_taken_for_committed(self, repo):
+        # 저장소 밖을 가리키는 경로처럼 git이 보지 못하는 값은 "커밋되지 않은 것이 없다"가 아니다.
+        self._with_fixed_ac(repo, ac_files=())
+        (repo / "phases" / "a" / "index.json").write_text(json.dumps(
+            {"phase": "a", "steps": [{"step": 0, "name": "s", "ac_files": ["../outside/test_a.py"]}]}))
+        _git(repo, "add", "-A")
+        _commit(repo, "outside")
+        assert rp.uncommitted_phase_files(repo, "a") is None
+        error = rp.start_phase({"dir": "a"}, repo, dry_run=True)
+        assert error and "확인하지 못했다" in error
+
+    def test_phase_with_an_uncommitted_fixed_acceptance_test_is_not_started(self, repo, capsys):
+        self._with_fixed_ac(repo)
+        (repo / "tests" / "ac" / "test_a.py").write_text("def test_a():\n    assert answer() == 42\n")
+        error = rp.start_phase({"dir": "a"}, repo, dry_run=True)
+        assert error and "커밋되지 않은" in error and "tests/ac/test_a.py" in error
+        assert "시작:" not in capsys.readouterr().out
+        assert rp.start_phase({"dir": "b"}, repo, dry_run=True) is None
+
 
 class TestCopyIgnoredIncludes:
     """새 worktree는 커밋된 파일만 갖는다. .worktreeinclude에 적힌, git이 무시하는 로컬 파일(.env 등)을 함께 가져간다."""

@@ -15,7 +15,8 @@
   merge가 들여올 경로에 git에 없는 로컬 파일(무시되는 파일 포함)이 있으면 덮어쓰지 않고 사람에게 넘긴다.
 --watch 없이는 한 번 띄우고 끝난다. 앞선 phase를 merge한 뒤 다시 실행하면 다음 묶음이 시작된다.
 
-worktree는 커밋된 내용으로 만들어진다. phases/ 파일이 커밋되지 않았으면 그 phase는 띄우지 않고 실패로 끝난다.
+worktree는 커밋된 내용으로 만들어진다. phases/ 파일이나 그 phase의 고정 AC(ac_files, fixed_ac_paths)가 커밋되지 않았으면
+그 phase는 띄우지 않고 실패로 끝난다.
 git이 무시하는 로컬 파일(.env 등)은 .worktreeinclude에 적힌 것만 새 worktree로 복사한다.
 worktree에서도 무시되는 파일만 복사한다. 무시 규칙이 커밋되지 않았거나 worktree에서는 추적 중인 파일은
 복사하면 그 phase의 커밋에 실리므로 복사하지 않고 알린다.
@@ -464,10 +465,43 @@ def describe_stuck_here(name: str, status: str) -> str:
             f"python3 scripts/execute.py {name}을 다시 실행한다")
 
 
-def uncommitted_phase_files(root: Path, name: str) -> list:
-    """이 phase를 띄우는 데 필요한데 커밋되지 않은 파일. worktree에는 커밋된 내용만 들어간다."""
-    r = subprocess.run(["git", "status", "--porcelain", "--", "phases/index.json", f"phases/{name}"],
+def _listed_paths(value) -> list:
+    """경로 목록으로 읽을 수 있는 값이면 그 경로들, 아니면 빈 목록. 글자 하나를 그대로 돌리면 엉뚱한 경로들을 본다."""
+    if not isinstance(value, list):
+        return []
+    return [path for path in value if isinstance(path, str) and path]
+
+
+def local_fixed_ac_paths(root: Path, name: str) -> list:
+    """이 폴더에 있는 그대로 읽은 이 phase의 고정 AC 경로: phases/<name>/index.json의 step별 ac_files와
+    harness.config.json의 fixed_ac_paths(커밋된 설정과 이 폴더의 설정 모두). 읽을 수 없는 파일은 건너뛴다
+    (정의가 깨졌으면 phase 자체가 돌지 못하고, merge_phase가 시작 커밋의 정의로 다시 본다)."""
+    paths = []
+    try:
+        steps = json.loads((root / "phases" / name / "index.json").read_text(encoding="utf-8")).get("steps")
+    except (OSError, ValueError, AttributeError):
+        steps = None
+    for step in steps if isinstance(steps, list) else []:
+        paths += _listed_paths(step.get("ac_files")) if isinstance(step, dict) else []
+    try:
+        local = json.loads((root / cfg.CONFIG_FILE.name).read_text(encoding="utf-8")).get("fixed_ac_paths")
+    except (OSError, ValueError, AttributeError):
+        local = None
+    # 고치던 중인 설정에만 적힌 폴더도 사람이 지키려는 폴더다. 커밋된 설정은 merge_phase가 쓰는 것이다.
+    paths += _listed_paths(local) + (configured_fixed_paths(root, "HEAD") or [])
+    return list(dict.fromkeys(paths))
+
+
+def uncommitted_phase_files(root: Path, name: str) -> Optional[list]:
+    """이 phase를 띄우는 데 필요한데 커밋되지 않은 파일(고치거나, stage만 했거나, 추적하지 않는 것). 확인하지 못했으면 None.
+    worktree에는 커밋된 내용만 들어간다. phase 정의뿐 아니라 고정 AC도 본다. 이미 추적 중인 AC 파일에 단언을 더하고
+    커밋하지 않으면 worktree는 옛 AC를 돌리고, 새 단언은 한 번도 돌지 않은 채 그 phase가 사람 없이 합쳐질 수 있다."""
+    paths = ["phases/index.json", f"phases/{name}", *local_fixed_ac_paths(root, name)]
+    # 경로는 적힌 글자 그대로 맞춘다(changed_between과 같다). `[id].test.tsx`를 패턴으로 읽으면 다른 파일을 본다.
+    r = subprocess.run(["git", "--literal-pathspecs", "status", "--porcelain", "--untracked-files=all", "--", *paths],
                        cwd=root, capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
     return [line[3:] for line in r.stdout.splitlines()]
 
 
@@ -562,6 +596,9 @@ def start_phase(phase: dict, root: Path, dry_run: bool = False) -> Optional[str]
     """phase 하나를 띄운다. 띄우지 못했으면 이유를 돌려준다."""
     name = phase["dir"]
     uncommitted = uncommitted_phase_files(root, name)
+    if uncommitted is None:
+        return ("phase 정의와 고정 AC가 커밋됐는지 확인하지 못했다(git status 실패: ac_files나 fixed_ac_paths가 "
+                "저장소 밖을 가리키는지 본다). 띄우지 않았다. 바로잡은 뒤 다시 실행한다")
     if uncommitted:
         return (f"커밋되지 않은 파일이 있어 띄우지 않았다({', '.join(uncommitted)}). "
                 "worktree에는 커밋된 내용만 들어간다. 커밋한 뒤 다시 실행한다")
