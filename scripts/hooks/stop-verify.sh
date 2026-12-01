@@ -38,7 +38,8 @@ if [ -n "$SESSION_CWD" ] && [ -d "$SESSION_CWD" ] && [ -n "$ROOT" ]; then
 fi
 cd "$ROOT" 2>/dev/null || exit 0
 
-# cargo_manifests: 이 체크아웃의 Cargo.toml들(한 줄에 하나). .gitignore 대상(target/)과 .fast/(fast-anything의 포팅 작업 폴더)는 뺀다.
+# cargo_manifests: 이 체크아웃의 Cargo.toml들(한 줄에 하나). .gitignore 대상(target/), .fast/(fast-anything의 포팅 작업 폴더),
+# vendor 받은 crate는 뺀다.
 # 아직 커밋하지 않은 crate도 넣는다(--others). git 저장소가 아니면 루트의 Cargo.toml만 본다.
 cargo_manifests() {
   local manifest
@@ -50,6 +51,8 @@ cargo_manifests() {
     case "/$manifest" in
       */.fast/*) continue ;;
     esac
+    # `cargo vendor`가 받아 둔 남의 crate(폴더에 .cargo-checksum.json이 있다)는 우리 코드가 아니다.
+    [ -f "$(dirname "$manifest")/.cargo-checksum.json" ] && continue
     printf '%s\n' "$manifest"
   done
 }

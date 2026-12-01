@@ -357,6 +357,19 @@ def test_generated_and_ignored_crates_are_left_out(project, cargo):
     assert _stop_rust(project)[2:4] == (ALL_CHECKS, [])
 
 
+def test_vendored_crates_are_not_checked(project, cargo):
+    # `cargo vendor`가 받아 둔 남의 crate. 폴더마다 .cargo-checksum.json이 있다. 우리 코드가 아니라 형식·린트 검사 대상이 아니다.
+    _add(project, "Cargo.toml", "vendor/serde/Cargo.toml", "vendor/serde/.cargo-checksum.json",
+         "crates/a/vendor/x/Cargo.toml", "crates/a/vendor/x/.cargo-checksum.json")
+    _, _, _, cargo_ran, ran_in = _stop_rust(project)
+    assert cargo_ran == CARGO_CHECKS and set(ran_in) == {project.resolve()}
+
+
+def test_only_vendored_crates_means_nothing_to_check(project, cargo):
+    _add(project, "vendor/serde/Cargo.toml", "vendor/serde/.cargo-checksum.json")
+    assert _stop_rust(project)[2:4] == (ALL_CHECKS, [])
+
+
 def test_missing_cargo_blocks_instead_of_passing(project, tmp_path):
     # Cargo.toml은 있는데 cargo가 없으면 검증하지 못한 것이다. 통과로 끝내지 않는다.
     import shutil
