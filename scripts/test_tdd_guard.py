@@ -326,9 +326,21 @@ def test_rust_path_of_another_target_is_not_a_test(project, crate, other):
     assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
 
 
-def test_rust_declared_test_path_cannot_point_outside_the_crate(project, crate):
-    _touch(project, "elsewhere/api.rs")
-    _manifest(project, crate, '[[test]]\nname = "api"\npath = "../../elsewhere/api.rs"\n')
+def test_rust_declared_test_shared_with_other_crates_in_the_project_counts(project, crate):
+    # 여러 crate가 함께 쓰는 통합 테스트를 crate 밖(저장소 안)에 두고 path로 가리킬 수 있다. cargo는 그 파일을 돌린다.
+    _manifest(project, crate, '[[test]]\nname = "api"\npath = "../shared/api.rs"\n')
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+    _touch(project, "crates/shared/api.rs")
+    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
+
+
+@pytest.mark.parametrize("path", ["../../../outside/api.rs", "/etc/api.rs"])
+def test_rust_declared_test_path_cannot_point_outside_the_project(project, crate, path):
+    # 프로젝트 밖의 파일은 이 저장소가 지키는 테스트가 아니다.
+    outside = project.parent / "outside"
+    outside.mkdir()
+    (outside / "api.rs").write_text("// x\n")
+    _manifest(project, crate, f'[[test]]\nname = "api"\npath = "{path}"\n')
     assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
 
 

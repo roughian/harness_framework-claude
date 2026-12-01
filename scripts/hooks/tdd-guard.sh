@@ -201,15 +201,20 @@ case "$NAME" in
 
     # declared_rust_test_exists <crate 폴더>: Cargo.toml의 [[test]] 표가 가리키는 .rs 파일 가운데 실제로 있는 것이 있으면 성공.
     # path를 적지 않은 표는 tests/<name>.rs 나 tests/<name>/main.rs 다. 다른 표([[bench]]·[[example]]·[[bin]]·[lib])의 path는 테스트가 아니다.
-    # crate 밖을 가리키는 경로(절대 경로, ..)는 세지 않는다.
+    # 프로젝트 밖을 가리키는 경로(절대 경로, 프로젝트를 벗어나는 ..)는 세지 않는다.
     declared_rust_test_exists() {
-      local declared
+      local declared folder
       while IFS= read -r declared; do
-        case "/$declared/" in
-          //*|*/../*) continue ;;
-        esac
         case "$declared" in
-          *.rs) [ -f "$1/$declared" ] && return 0 ;;
+          /*) continue ;;
+          *.rs) ;;
+          *) continue ;;
+        esac
+        [ -f "$1/$declared" ] || continue
+        # 여러 crate가 함께 쓰는 테스트는 crate 밖(../shared/api.rs)에 있을 수 있다. 풀어 쓴 자리가 프로젝트 안이면 센다.
+        folder=$(cd "$1/$(dirname "$declared")" 2>/dev/null && pwd) || continue
+        case "$folder/" in
+          "$PROJECT_ROOT"/*) return 0 ;;
         esac
       done <<DECLARED
 $(awk '

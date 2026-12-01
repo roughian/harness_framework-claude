@@ -1234,7 +1234,8 @@ class TestReviewBase:
 
     def test_verify_review_records_the_pass_for_the_range_that_was_reviewed(self, run):
         # 이번 호출의 base로 기록하면 이전 리뷰가 보지 않은 범위(main에서 feat-base까지)도 통과로 남는다.
-        result, _ = run("main", self._blocked(base="feat-base", base_commit=self.FEAT_BASE))
+        # (이전 리뷰가 커밋만 본 것일 때의 이야기다. 그렇지 않은 사슬의 통과는 아예 기록하지 않는다.)
+        result, _ = run("main", self._blocked(base="feat-base", base_commit=self.FEAT_BASE, committed_only=True))
         assert result["blocking"] == 0
         assert rv.is_passed(f"fork-point-of-{self.FEAT_BASE}", HEAD_SHA)
         assert not rv.is_passed(f"fork-point-of-{self.MAIN}", HEAD_SHA)
@@ -1624,6 +1625,34 @@ class TestStatusAndCache:
             again = rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work, head=HEAD_SHA,
                                   previous=previous)
         assert again["committed_only"] is False
+
+    @pytest.mark.parametrize("previous_mark", [{"committed_only": False}, {}])
+    def test_verify_review_that_passes_after_an_uncommitted_first_review_leaves_no_pass(self, tmp_path, previous_mark):
+        # 통과 기록이 남으면 pre-push는 리뷰를 건너뛴다. 첫 리뷰가 로컬 수정에 가려진 채 본 커밋이, 수정분만 본 검증 리뷰의
+        # 통과로 push된다. 이런 사슬의 통과는 기록하지 않아, 커밋 전체를 보는 리뷰를 다시 거치게 한다.
+        merged = rv.merge({"codex": _result([_finding(priority=1, title="race in cache")], score=40)}, failed={})
+        previous = {"base": "main", "base_commit": "1" * 40, "head": "a" * 40, **merged, **previous_mark}
+        work = tmp_path / "w"
+        work.mkdir()
+        runner, _ = _writer(work, {"codex": {**_result(), "resolved": [1]}})
+        with patch.object(rv, "run_local", side_effect=runner), patch.object(rv, "keep_result") as keep:
+            again = rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work, head=HEAD_SHA,
+                                  previous=previous)
+        assert again["blocking"] == 0 and again["committed_only"] is False
+        keep.assert_not_called()
+
+    def test_verify_review_that_still_blocks_after_an_uncommitted_first_review_takes_the_pass_back(self, tmp_path):
+        # 차단은 다르다. 범위가 무엇이든 이 커밋에서 고칠 것이 남았으므로 결과를 보관하고 예전 통과를 지운다(범위 없이).
+        merged = rv.merge({"codex": _result([_finding(priority=1, title="race in cache")], score=40)}, failed={})
+        previous = {"base": "main", "base_commit": "1" * 40, "head": "a" * 40, **merged, "committed_only": False}
+        work = tmp_path / "w"
+        work.mkdir()
+        runner, _ = _writer(work, {"codex": {**_result(), "resolved": []}})
+        with patch.object(rv, "run_local", side_effect=runner), patch.object(rv, "keep_result") as keep:
+            again = rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work, head=HEAD_SHA,
+                                  previous=previous)
+        assert again["blocking"] == 1
+        assert [call.args[1:] for call in keep.call_args_list] == [("", HEAD_SHA)]
 
     def test_verify_review_of_a_committed_first_review_saw_committed_content_only(self, tmp_path):
         self._review(tmp_path, [_finding(priority=0)])

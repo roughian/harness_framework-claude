@@ -1,8 +1,8 @@
 {
   "selection": {
     "source": "https://artificialanalysis.ai/models",
-    "selected_at": "2026-10-10",
-    "rationale": "worker Sonnet 5.5 max(56, 141 tok/s, $5.46/task: 상위권 중 최고속), claude reviewer Opus 5.5 max(58 최상위, worker와 다른 모델), codex reviewer GPT-6.2 Astra max(사용자 결정 2026-12-01: 새 모델로 올린다. 이 기기의 codex models_cache에 gpt-6.2-astra가 있고 max로 호출해 응답을 확인했다. 점수는 이번에 다시 확인하지 않았다)",
+    "selected_at": "2026-12-01",
+    "rationale": "2026-12-01 확인(artificialanalysis.ai 순위표, max 기준): worker Sonnet 5.5(55, $10.02/task, 31.3분: 범위와 검사가 정해진 구현은 Sonnet급으로 충분), claude reviewer Opus 5.5(59, $10.04/task, 25.0분: worker와 다른 모델. Anthropic 최상위는 Fable 5.2(65, $26.54/task, 41.5분)이고 claude -p의 Fable 요청은 묻지 않고 사용량 크레딧으로 청구될 수 있어 사용자가 정할 때만 쓴다), codex reviewer GPT-6.2 Astra(62 OpenAI 최상위, $4.00/task, 16.5분: 사용자 결정 2026-12-01. 이 기기의 codex models_cache에 gpt-6.2-astra가 있고 max로 호출해 응답을 확인했다. GPT-6 Astra는 순위표에서 빠졌다)",
     "effort_rationale": "claude 역할은 high에서 시작하고 worker는 실패한 재시도만 xhigh→max로 올린다(사람 없이 도는 세션은 high, max는 재 본 이득이 있을 때만: claude.dev which-claude-model-should-you-build-with, spending-your-effort). codex는 max로 둔다(2026-11-24 측정): 리뷰어 둘이 함께 돌아 codex를 high로 내려도 Claude 리뷰어 시간 아래로는 줄지 않는다. 약 2,900줄 diff에서 codex max 196초·high 132초·Claude 149초라 줄어드는 상한은 리뷰 한 번에 47초(24%)였고, 두 단계가 찾은 지적은 서로 달랐다(1회 비교라 품질 차이는 확인하지 못함). 리뷰는 run_phases.py --watch가 사람 없이 merge하기 전의 마지막 관문이라, 같은 diff 여러 개로 지적을 비교한 근거 없이 내리지 않는다"
   },
   "roles": {

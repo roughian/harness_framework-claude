@@ -903,7 +903,14 @@ def run_review(base: str, out: Path, *, config: Optional[dict] = None, work_dir:
     _write_json_atomic(out, merged)
     write_status({**status, "state": "done", "finished_at": _now(), "blocking": merged["blocking"]})
     # 커밋되지 않은 변경이 섞인 리뷰는 커밋의 기록으로 남기지 않는다(PR 단계·pre-push가 그 커밋의 결과로 믿는다).
-    if head:
+    if is_committed and not committed_only:
+        # 이번 리뷰는 커밋을 봤지만 이어받은 첫 리뷰가 커밋되지 않은 변경을 봤다(또는 그것을 남기지 않은 옛 결과다).
+        # 검증 리뷰는 수정분만 보므로, 이 사슬의 통과를 기록하면 로컬 수정에 가려진 채 리뷰된 커밋이 pre-push를
+        # 리뷰 없이 지난다. 통과는 남기지 않아 커밋 전체를 보는 리뷰를 다시 거치게 한다. 차단은 범위 없이 보관해
+        # 이 커밋의 예전 통과를 지운다.
+        if merged["blocking"]:
+            keep_result(merged, "", reviewed_head)
+    elif head:
         # 커밋을 준 리뷰는 `기준...head`를 본다: 둘이 갈라진 커밋부터다.
         keep_result(merged, _range_start(base_commit, reviewed_head), reviewed_head)
     elif is_committed:
