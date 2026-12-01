@@ -46,7 +46,7 @@
 - `steps[].step`: 0부터 시작하는 순번.
 - `steps[].name`: kebab-case slug.
 - `steps[].status`: 초기값은 모두 `"pending"`.
-- `steps[].ac`, `steps[].ac_files`: 고정 AC(C절 9번). 선택 항목이다. `ac_files`는 phase 실행 전에 커밋되어 있어야 한다(phase 첫 실행 때 기록한 `ac_base` 커밋과 비교한다. 없으면 step을 blocked로 둔다).
+- `steps[].ac`, `steps[].ac_files`: 고정 AC(C절 9번). 선택 항목이다. `ac_files`는 phase 실행 전에 커밋되어 있어야 한다(phase 첫 실행 때 기록한 `ac_base` 커밋과 비교한다. 없으면 step을 blocked로 둔다). AC 커맨드도 그 커밋의 것으로 판정한다. 실행 도중에 index.json의 `ac`를 고쳐도 판정은 바뀌지 않는다(나중에 더한 AC는 쓰인다). 이미 시작한 phase의 `ac`를 바꾸려면 고친 index.json을 커밋한 뒤 시작 기록을 지운다(index.json의 `ac_base`와 git 폴더의 `harness-ac-base-<phase>` — 멈출 때 나오는 안내에 경로가 있다). 이유: worker와 리뷰 수정 세션이 자기를 판정할 명령을 고칠 수 없어야 한다.
 - `harness.config.json`의 `fixed_ac_paths`: 오케스트레이터가 쓴 인수 테스트를 모아 두는 폴더·파일(저장소 기준, 기본 `tests/ac/`). `ac_files`에 적지 않은 파일도 이 아래에 있으면 고정 AC로 다룬다. 이유: AC 커맨드는 목록에 없는 파일의 테스트도 돌린다. 프로젝트의 인수 테스트 폴더가 다르면 이 값을 고친다.
 - `steps[].effort`(선택): 이 step의 첫 시도 effort(`low`·`medium`·`high`·`xhigh`·`max`). 적지 않으면 `roles.worker.effort`다. 정해진 패턴을 옮기는 기계적인 step은 낮게, 숨은 경계 사례가 많은 step은 높게 둔다(F절 effort 규칙). 재시도는 사다리에서 이 값보다 높은 칸만 오른다.
 - `steps[].ac_red_before`: 작업 전에 `ac`가 실패했는지. execute.py가 worker를 부르기 전에 `ac`를 한 번 돌려 기록한다. 생성 시 넣지 않는다.
