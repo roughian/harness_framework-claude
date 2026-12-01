@@ -173,6 +173,34 @@ case "$NAME" in
     # 테스트 모듈 표시: 모듈에 붙이는 #[cfg(test)]와 파일 전체에 거는 #![cfg(test)]
     TEST_MARK='#!?\[cfg\(test\)\]'
 
+    # declared_rust_test_exists <crate 폴더>: Cargo.toml의 [[test]] 표에 적힌 path 가운데 실제로 있는 .rs 파일이 있으면 성공.
+    # 다른 표([[bench]]·[[example]]·[[bin]]·[lib])의 path는 테스트가 아니다. crate 밖을 가리키는 경로(절대 경로, ..)는 세지 않는다.
+    declared_rust_test_exists() {
+      local declared
+      while IFS= read -r declared; do
+        case "/$declared/" in
+          //*|*/../*) continue ;;
+        esac
+        case "$declared" in
+          *.rs) [ -f "$1/$declared" ] && return 0 ;;
+        esac
+      done <<DECLARED
+$(awk '
+  /^[[:space:]]*\[/ { in_test = ($0 ~ /^[[:space:]]*\[\[test\]\][[:space:]]*(#.*)?$/) ; next }
+  in_test && /^[[:space:]]*path[[:space:]]*=/ {
+    line = $0
+    sub(/^[[:space:]]*path[[:space:]]*=[[:space:]]*/, "", line)
+    quote = substr(line, 1, 1)
+    if (quote != "\"" && quote != "\047") next
+    line = substr(line, 2)
+    end = index(line, quote)
+    if (end > 1) print substr(line, 1, end - 1)
+  }
+' "$1/Cargo.toml" 2>/dev/null)
+DECLARED
+      return 1
+    }
+
     TEST_FOUND=false
     # 1) crate의 통합 테스트. cargo가 돌리는 것은 tests/<이름>.rs 와 tests/<이름>/main.rs 뿐이다.
     #    tests/common/mod.rs 같은 보조 파일만 남았으면 돌 테스트가 없다.
@@ -180,6 +208,9 @@ case "$NAME" in
        && { find "$PROJECT_ROOT/$TESTS_REL" -mindepth 1 -maxdepth 1 -type f -name '*.rs' -print -quit 2>/dev/null
             find "$PROJECT_ROOT/$TESTS_REL" -mindepth 2 -maxdepth 2 -type f -name main.rs -print -quit 2>/dev/null
           } | grep -q .; then
+      TEST_FOUND=true
+    # 1-b) Cargo.toml의 [[test]]에 경로를 적어 둔 통합 테스트(tests/ 밖이나 하위 폴더). 그 파일이 crate 안에 실제로 있어야 한다.
+    elif declared_rust_test_exists "$PROJECT_ROOT/$CRATE_REL"; then
       TEST_FOUND=true
     # 2) 이 파일에 이미 테스트 모듈이 있다
     elif [ -f "$PROJECT_ROOT/$REL" ] && grep -qE "$TEST_MARK" "$PROJECT_ROOT/$REL"; then

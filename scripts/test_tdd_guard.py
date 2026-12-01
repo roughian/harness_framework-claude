@@ -294,6 +294,44 @@ def test_rust_name_that_only_contains_test_is_still_implementation(project, crat
     assert _rust_decision(project, f"{crate}/{path}").get("permissionDecision") == "deny"
 
 
+def _manifest(project, crate, text):
+    (project / crate / "Cargo.toml").write_text(text)
+
+
+@pytest.mark.parametrize("declared", [
+    '[[test]]\nname = "api"\npath = "integration/api.rs"\n',
+    "[package]\nname = 'core'\n\n[[test]]\n  name = 'api'\n  path = 'integration/api.rs'  # 따로 둔 자리\n\n[dependencies]\n",
+])
+def test_rust_integration_test_declared_in_the_manifest_counts(project, crate, declared):
+    # tests/ 밖에 두고 Cargo.toml의 [[test]]에 경로를 적은 통합 테스트도 cargo가 돌린다.
+    _touch(project, f"{crate}/integration/api.rs")
+    _manifest(project, crate, declared)
+    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
+
+
+def test_rust_declared_test_whose_file_is_missing_does_not_count(project, crate):
+    _manifest(project, crate, '[[test]]\nname = "api"\npath = "integration/api.rs"\n')
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+
+
+@pytest.mark.parametrize("other", [
+    '[[bench]]\nname = "speed"\npath = "perf/speed.rs"\n',
+    '[[example]]\nname = "demo"\npath = "demo/main.rs"\n',
+    '[lib]\npath = "src/lib.rs"\n',
+    '[[test]]\nname = "api"\n\n[[bin]]\nname = "tool"\npath = "src/lib.rs"\n',
+])
+def test_rust_path_of_another_target_is_not_a_test(project, crate, other):
+    _touch(project, f"{crate}/perf/speed.rs", f"{crate}/demo/main.rs")
+    _manifest(project, crate, other)
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+
+
+def test_rust_declared_test_path_cannot_point_outside_the_crate(project, crate):
+    _touch(project, "elsewhere/api.rs")
+    _manifest(project, crate, '[[test]]\nname = "api"\npath = "../../elsewhere/api.rs"\n')
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+
+
 def test_rust_test_in_another_crate_does_not_cover_this_one(project, crate):
     _touch(project, "crates/other/Cargo.toml", "crates/other/tests/a.rs")
     assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
