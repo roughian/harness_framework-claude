@@ -125,6 +125,9 @@ class StepExecutor:
     # 바꾼 것을 되돌렸음을 확인하면 지운다. 남아 있으면 그 세션은 뒷정리 없이 끝난 것이다(세션 도중 execute.py가 죽었거나,
     # 되돌릴 수 없는 새 파일이 남았다). 실행 표시처럼 git 폴더에 둔다: 작업 폴더에 두면 `git add -A`에 실려 커밋된다.
     FIX_SESSION_FILE = "harness-fix-session-{phase}"
+    # 고정 AC 기준 커밋(ac_base)을 index.json과 함께 적어 두는 파일 이름(git 폴더 안). index.json은 worker와 수정 세션이
+    # 고치는 파일이라, 거기 적힌 기준만 믿으면 세션이 AC 커맨드를 고쳐 커밋하고 기준을 그 커밋으로 옮길 수 있다.
+    AC_BASE_FILE = "harness-ac-base-{phase}"
     TZ = timezone(timedelta(hours=9))
     # worker가 status를 바꾸지 않고 끝났을 때의 기본 에러 문구.
     NO_STATUS_MESSAGE = "Step did not update status"
@@ -505,13 +508,72 @@ class StepExecutor:
         return section + "\n"
 
     def _ac_base(self) -> str:
-        """고정 AC 비교 기준 커밋. phase 첫 실행 때 한 번만 정해 index.json에 남긴다.
-        실행마다 HEAD로 잡으면 앞 실행·앞 step에서 커밋된 AC 수정이 새 기준이 되어 검출되지 않는다."""
+        """고정 AC 비교 기준 커밋(phase의 시작). phase 첫 실행 때 한 번만 정해 index.json과 git 폴더(AC_BASE_FILE)에 남긴다.
+        실행마다 HEAD로 잡으면 앞 실행·앞 step에서 커밋된 AC 수정이 새 기준이 되어 검출되지 않는다.
+        둘이 다르면 git 폴더의 것을 쓰고 index.json을 그것으로 되돌린다: index.json은 세션이 고칠 수 있는 파일이다.
+        git 폴더에 없으면(이 기록을 남기기 전에 시작한 phase, 새로 받은 저장소) index.json의 것을 이어받는다."""
+        kept_file = self._git_dir_file(self.AC_BASE_FILE)
+        kept = self._read_kept(kept_file)
         index = self._read_json(self._index_file)
-        if "ac_base" not in index:
-            index["ac_base"] = self._run_git("rev-parse", "HEAD").stdout.strip()
+        written = index.get("ac_base")
+        base = kept or written or self._run_git("rev-parse", "HEAD").stdout.strip()
+        if written != base:
+            if written:
+                print(f"  ! index.json의 ac_base({written[:7]})가 처음 기록({base[:7]})과 달라 처음 기록으로 되돌렸다")
+            index["ac_base"] = base
             self._write_json(self._index_file, index)
-        return index["ac_base"]
+        if kept_file and base and not kept:
+            kept_file.write_text(f"{base}\n")
+        return base
+
+    def _ac_base_reset_hint(self) -> str:
+        """기준 커밋을 다시 잡게 하는 방법. 두 기록을 모두 지워야 한다(git 폴더의 것이 있으면 그것을 쓴다)."""
+        kept_file = self._git_dir_file(self.AC_BASE_FILE)
+        return "index.json의 ac_base를 지우고" + (f"(git 폴더의 {kept_file}도 지운다)" if kept_file else "") + " 다시 실행"
+
+    def _start_steps(self) -> tuple:
+        """phase 시작 커밋(_ac_base)의 index.json에 적힌 step 목록을 (목록, 읽지 못한 이유)로 돌려준다. 그 커밋에
+        index.json이 없으면(phase 정의를 커밋하지 않고 시작했다) 목록은 None이고 이유는 빈 문자열이다.
+        AC 커맨드와 ac_files는 여기서 읽는다. 작업 폴더의 index.json은 worker와 수정 세션이 고치는 파일이라, 거기서 읽으면
+        판정받는 쪽이 자기를 판정할 커맨드를 좁히거나 지울 수 있다(run_phases.fixed_ac_of도 시작 커밋에서 읽는다)."""
+        base = self._ac_base()
+        spec = f"{base}:phases/{self._phase_dir_name}/index.json"
+        if self._run_git("cat-file", "-e", spec).returncode != 0:
+            if base and self._run_git("cat-file", "-e", f"{base}^{{commit}}").returncode == 0:
+                return None, ""
+            return None, f"기준 커밋({base[:7] or '기록 없음'})을 git에서 찾지 못했다"
+        r = self._run_git("show", spec)
+        try:
+            steps = json.loads(r.stdout)["steps"] if r.returncode == 0 else None
+        except (ValueError, KeyError, TypeError):
+            steps = None
+        if not (isinstance(steps, list) and all(isinstance(s, dict) and "step" in s for s in steps)):
+            return None, f"기준 커밋({base[:7]})의 phases/{self._phase_dir_name}/index.json을 읽지 못했다"
+        return steps, ""
+
+    def _fixed_steps(self, steps: list) -> tuple:
+        """steps(작업 폴더의 index.json에서 읽은 것)에 시작 커밋의 고정 AC를 덮어 (목록, 에러)로 돌려준다.
+        AC는 더할 수는 있어도 바꾸거나 뺄 수는 없다: 시작 커밋에 ac가 있던 step은 그 커맨드로 판정하고, ac_files는 두 목록을
+        합친다. 시작 커밋에 없던 AC(그 뒤 오케스트레이터가 더한 것)는 판정을 느슨하게 하지 못하니 그대로 쓴다. 시작 커밋에
+        있던 step을 목록에서 지웠어도 그 AC는 남긴다. 시작 커밋을 읽지 못하면 지금 목록의 AC로 판정하지 않고 에러를 낸다."""
+        start, error = self._start_steps()
+        if error:
+            return steps, f"고정 AC를 정한 {error}. AC를 고친 세션의 커맨드로 판정하지 않으려고 멈췄다. 저장소 상태를 확인한 뒤 다시 실행한다"
+        if start is None:
+            listed = [str(s["step"]) for s in steps if s.get("ac") or s.get("ac_files")]
+            if not listed:
+                return steps, None
+            return steps, (f"phases/{self._phase_dir_name}/index.json이 기준 커밋({self._ac_base()[:7]})에 없어 step "
+                           f"{', '.join(listed)}의 AC가 고정되지 않았다. index.json을 커밋하고 {self._ac_base_reset_hint()}")
+        at_start = {s["step"]: s for s in start}
+        merged = []
+        for step in steps:
+            fixed = at_start.get(step["step"]) or {}
+            files = list(dict.fromkeys([*(fixed.get("ac_files") or []), *(step.get("ac_files") or [])]))
+            merged.append({**step, **({"ac": fixed["ac"]} if fixed.get("ac") else {}),
+                           **({"ac_files": files} if files else {})})
+        present = {step["step"] for step in steps}
+        return merged + [s for s in start if s["step"] not in present and (s.get("ac") or s.get("ac_files"))], None
 
     def _ac_red_before_work(self, step: dict) -> bool:
         """worker를 부르기 전에 고정 AC가 실패하는지. step마다 처음 한 번만 재서 index.json에 남긴다.
@@ -544,10 +606,16 @@ class StepExecutor:
     # 그대로이고 AC 커맨드가 통과한다. step의 커밋만 이 기준을 지나면, 그 뒤의 수정이 AC를 느슨하게 고치거나 깨뜨린 채
     # 검증 리뷰만 통과해 완료가 된다(리뷰어는 읽기 전용이라 AC를 돌려 보지 못한다).
 
+    def _phase_fixed_steps(self) -> list:
+        """이 phase의 모든 step에 시작 커밋의 고정 AC를 덮은 목록(_fixed_steps). 그것을 모르면 phase를 막는다."""
+        steps, error = self._fixed_steps(self._read_json(self._index_file)["steps"])
+        if error:
+            self._block_phase(f"review: {error}")
+        return steps
+
     def _fixed_ac_paths(self) -> list:
         """이 phase의 고정 AC 경로: 모든 step의 ac_files와, 목록에 없는 인수 테스트가 있는 설정의 fixed_ac_paths."""
-        steps = self._read_json(self._index_file)["steps"]
-        listed = [f for s in steps for f in s.get("ac_files") or []]
+        listed = [f for s in self._phase_fixed_steps() for f in s.get("ac_files") or []]
         return list(dict.fromkeys(listed + cfg.fixed_ac_paths(self._config)))
 
     def _fixed_ac_listing(self, *args) -> list:
@@ -571,9 +639,10 @@ class StepExecutor:
     def _failed_acs(self) -> list:
         """모든 step의 AC 커맨드를 다시 돌려, 실패한 것을 'step 번호 이름(커맨드)'로 돌려준다.
         고정 AC를 모두 되돌린 뒤에 부른다. 한 step의 AC가 다른 step의 고정 파일을 읽을 수 있어서, 되돌리기와 실행을
-        step마다 번갈아 하면 아직 되돌리지 않은 파일로 통과한 AC가 최종 상태에서는 실패한다."""
+        step마다 번갈아 하면 아직 되돌리지 않은 파일로 통과한 AC가 최종 상태에서는 실패한다.
+        커맨드는 시작 커밋의 것이다(_fixed_steps). 수정 세션이 끝난 뒤의 index.json에서 읽으면 그 세션이 고친 커맨드로 판정한다."""
         failed = []
-        for step in self._read_json(self._index_file)["steps"]:
+        for step in self._phase_fixed_steps():
             error = self._run_ac(step) if step.get("ac") else None
             if error:
                 print(f"  ✗ Step {step['step']}: {step['name']} — {error}")
@@ -709,16 +778,27 @@ class StepExecutor:
 
     # --- 실행 루프 ---
 
+    def _block_if_ac_files_missing(self, step: dict, base: str):
+        missing = self._uncommitted_ac_files(step, base)
+        if missing:
+            self._block_step(step["step"], step["name"], f"고정 AC 파일이 기준 커밋({base[:7]})에 없음: "
+                             f"{', '.join(missing)}. 커밋하고 {self._ac_base_reset_hint()}")
+
     def _execute_single_step(self, step: dict) -> bool:
         """단일 step 실행 (재시도 포함). 완료되면 True, 실패/차단이면 False."""
         step_num, step_name = step["step"], step["name"]
         done = sum(1 for s in self._read_json(self._index_file)["steps"] if s["status"] == "completed")
         prev_error = None
         base = self._ac_base()
-        missing = self._uncommitted_ac_files(step, base)
-        if missing:
-            self._block_step(step_num, step_name, f"고정 AC 파일이 기준 커밋({base[:7]})에 없음: {', '.join(missing)}. "
-                             "커밋하고 index.json의 ac_base를 지운 뒤 다시 실행")
+        # 지금 목록으로 먼저 본다. 기준 커밋의 index.json을 읽지 못해 멈출 때도 커밋하지 않은 AC 파일을 알린다.
+        self._block_if_ac_files_missing(step, base)
+        # 이 step의 AC는 시작 커밋의 것이다. 앞 step의 worker가 index.json에서 이 step의 ac를 느슨하게 고치거나
+        # ac_files에서 파일을 뺐어도 그것으로 판정하지 않는다.
+        fixed, error = self._fixed_steps([step])
+        if error:
+            self._block_step(step_num, step_name, error)
+        step = fixed[0]
+        self._block_if_ac_files_missing(step, base)
         step_effort = step.get("effort")
         if step_effort and step_effort not in cfg.EFFORT_LEVELS:
             self._block_step(step_num, step_name, f"index.json에 적힌 이 step의 effort '{step_effort}'는 쓸 수 없다"
@@ -900,10 +980,24 @@ class StepExecutor:
             # 수정은 커밋해 둔다. 작업 폴더에 남기면 다시 실행할 때의 리뷰와 완료 커밋에 섞인다.
             self._block_phase(f"review: 리뷰 수정 뒤 {error}")
 
+    def _git_dir_file(self, name: str) -> Optional[Path]:
+        """실행 표시 옆(git 폴더 안)에 두는 이 phase의 기록 파일. name의 {phase}를 채운다. git 폴더를 찾지 못하면 None."""
+        r = self._run_git("rev-parse", "--absolute-git-dir")
+        git_dir = Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+        is_found = git_dir is not None and git_dir.is_absolute() and git_dir.is_dir()
+        return git_dir / name.format(phase=self._phase_dir_name) if is_found else None
+
+    @staticmethod
+    def _read_kept(path: Optional[Path]) -> str:
+        """git 폴더의 기록 파일에 적힌 커밋. 없으면 빈 문자열."""
+        try:
+            return path.read_text().strip() if path else ""
+        except OSError:
+            return ""
+
     def _fix_session_file(self) -> Optional[Path]:
         """수정 세션을 시작한 커밋을 적어 두는 파일(FIX_SESSION_FILE). git 저장소가 아니면 None."""
-        marker = phase_marker.marker_path(Path(self._root), self._phase_dir_name)
-        return marker.with_name(self.FIX_SESSION_FILE.format(phase=self._phase_dir_name)) if marker else None
+        return self._git_dir_file(self.FIX_SESSION_FILE)
 
     def _note_fix_session(self, commit: str) -> None:
         path = self._fix_session_file()
@@ -912,11 +1006,7 @@ class StepExecutor:
 
     def _unfinished_fix_session(self) -> str:
         """뒷정리 없이 끝난 수정 세션이 시작한 커밋. 없으면 빈 문자열."""
-        path = self._fix_session_file()
-        try:
-            return path.read_text().strip() if path else ""
-        except OSError:
-            return ""
+        return self._read_kept(self._fix_session_file())
 
     def _forget_fix_session_if_undone(self, fixed: list, before: str) -> None:
         """고정 AC가 세션을 시작한 커밋 그대로임을 확인했으면 그 세션의 기록을 지운다. 달라진 것이 남았으면 둔다
@@ -1058,6 +1148,10 @@ class StepExecutor:
         index.pop("blocked_reason", None)
         index.pop("blocked_at", None)
         self._write_json(self._index_file, index)
+        # 끝난 phase의 기준 커밋 기록은 지운다. 남기면 같은 이름으로 새로 만든 phase가 옛 기준으로 판정된다.
+        kept_base = self._git_dir_file(self.AC_BASE_FILE)
+        if kept_base:
+            kept_base.unlink(missing_ok=True)
         self._update_top_index("completed")
 
         self._run_git("add", "-A")
