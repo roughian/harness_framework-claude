@@ -713,6 +713,60 @@ class TestMergePhase:
         assert (pipeline / "phases" / "index.json").read_text() == "{}"
 
     @staticmethod
+    def _phase_that_brings(root, files):
+        """phase a가 files를 커밋하고 리뷰를 통과해 끝났다. 이 폴더에서 무시되는 경로도 커밋한다(git add -f)."""
+        (root / ".gitignore").write_text("build/\nlogs\ncache/\n")
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "-m", "ignore rules")
+        wt = _start_work(root, "a", files)
+        _git(wt, "add", "-f", *files)
+        return _settle(root, "a")
+
+    @pytest.mark.parametrize("brought, local", [
+        ("build/out.txt", "build/out.txt"),   # 같은 경로의 무시되는 파일
+        ("logs/today.txt", "logs"),            # 폴더가 들어올 자리에 무시되는 파일
+        ("cache", "cache/blob.bin"),           # 파일이 들어올 자리에 무시되는 폴더
+    ])
+    def test_ignored_local_file_in_the_way_is_not_overwritten(self, pipeline, brought, local):
+        # git merge는 기본으로 들어오는 경로와 겹치는 무시되는 파일을 덮어쓰고 성공한다. 그 파일은 git에 사본이 없어 되살릴 수 없다.
+        wt = self._phase_that_brings(pipeline, {brought: "from a\n"})
+        (pipeline / local).parent.mkdir(parents=True, exist_ok=True)
+        (pipeline / local).write_text("precious, never committed\n")
+        before = _git(pipeline, "rev-parse", "HEAD")
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert error and local in error and "되살릴 수 없다" in error
+        assert (pipeline / local).read_text() == "precious, never committed\n"
+        assert _git(pipeline, "rev-parse", "HEAD") == before and not rp.is_merging(pipeline)
+
+    def test_untracked_local_file_in_the_way_is_named_and_kept(self, pipeline):
+        wt = self._phase_that_brings(pipeline, {"src/a.txt": "from a\n"})
+        (pipeline / "src").mkdir()
+        (pipeline / "src" / "a.txt").write_text("mine\n")
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert error and "src/a.txt" in error
+        assert (pipeline / "src" / "a.txt").read_text() == "mine\n"
+
+    def test_ignored_local_file_beside_what_the_merge_brings_is_kept_and_merged(self, pipeline):
+        # 같은 폴더에 있어도 들어오는 경로와 겹치지 않는 무시되는 파일은 걸리지 않는다(빌드 산출물마다 사람을 부르면 합치지 못한다).
+        wt = self._phase_that_brings(pipeline, {"build/out.txt": "from a\n"})
+        (pipeline / "build").mkdir()
+        (pipeline / "build" / "other.txt").write_text("local\n")
+        assert rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline)) is None
+        assert (pipeline / "build" / "out.txt").read_text() == "from a\n"
+        assert (pipeline / "build" / "other.txt").read_text() == "local\n"
+
+    def test_merge_itself_is_told_not_to_overwrite_ignored_files(self, pipeline, monkeypatch):
+        # 미리 확인한 뒤 merge하기 전에 무시되는 파일이 생길 수 있다. git merge도 덮어쓰지 않게 한다.
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a")
+        calls = []
+        real_run = subprocess.run
+        monkeypatch.setattr(rp.subprocess, "run", lambda args, **kw: calls.append(args) or real_run(args, **kw))
+        assert rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline)) is None
+        merges = [args for args in calls if args[:2] == ["git", "merge"]]
+        assert merges and all("--no-overwrite-ignore" in args for args in merges)
+
+    @staticmethod
     def _manual_merge_in_progress(root):
         """사람이 다른 브랜치를 손으로 합치다 충돌을 풀어 둔(아직 커밋하지 않은) 상태."""
         (root / "notes.txt").write_text("base\n")

@@ -12,6 +12,7 @@
   위험도가 parallel.auto_merge_max_risk(기본 high) 이하인 phase뿐이다.
   고정 AC(step의 ac_files, 설정의 fixed_ac_paths 아래 파일)를 바꾼 phase는 리뷰를 통과했어도 합치지 않고 사람에게 넘긴다.
   합치기 전에 충돌을 메모리에서 먼저 확인하므로, 충돌하는 phase 때문에 이 폴더가 바뀌는 일은 없다.
+  merge가 들여올 경로에 git에 없는 로컬 파일(무시되는 파일 포함)이 있으면 덮어쓰지 않고 사람에게 넘긴다.
 --watch 없이는 한 번 띄우고 끝난다. 앞선 phase를 merge한 뒤 다시 실행하면 다음 묶음이 시작된다.
 
 worktree는 커밋된 내용으로 만들어진다. phases/ 파일이 커밋되지 않았으면 그 phase는 띄우지 않고 실패로 끝난다.
@@ -291,18 +292,54 @@ def is_merging(root: Path) -> bool:
 
 
 def merge_conflicts(root: Path, target: str, branch: str) -> tuple:
-    """(충돌 파일 목록, 확인하지 못한 이유). 실제로 합치기 전에 메모리에서 합쳐 본다(git merge-tree, git 2.38 이상).
-    이 폴더와 index를 건드리지 않으므로, 충돌하는 브랜치 때문에 진행 중인 작업이 흔들리지 않는다."""
+    """(합친 결과의 tree, 충돌 파일 목록, 확인하지 못한 이유). 실제로 합치기 전에 메모리에서 합쳐 본다
+    (git merge-tree, git 2.38 이상). 이 폴더와 index를 건드리지 않으므로, 충돌하는 브랜치 때문에 진행 중인 작업이 흔들리지 않는다.
+    tree는 충돌 없이 합쳐질 때만 준다(그 밖에는 빈 문자열)."""
     r = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", target, branch],
                        cwd=root, capture_output=True, text=True)
-    if r.returncode == 0:
-        return [], ""
     lines = r.stdout.splitlines()
-    files = lines[1:lines.index("")] if "" in lines else lines[1:]
+    if r.returncode == 0 and lines:
+        return lines[0].strip(), [], ""
+    files = (lines[1:lines.index("")] if "" in lines else lines[1:]) if r.returncode == 1 else []
     if files:
-        return files, ""
+        return "", files, ""
     detail = (r.stderr or r.stdout).strip().splitlines()
-    return [], detail[0] if detail else "git merge-tree 실패"
+    return "", [], detail[0] if detail else "git merge-tree 실패"
+
+
+def local_files_in_the_way(root: Path, tree: str) -> Optional[list]:
+    """합친 결과(tree)를 이 폴더에 풀면 덮어쓰거나 지워질, git에 없는 로컬 파일(무시되는 것과 추적하지 않는 것).
+    확인하지 못했으면 None.
+    merge-tree는 커밋끼리의 충돌만 본다. git merge는 들어오는 경로와 겹치는 무시되는 파일을 기본으로 덮어쓰고 성공하는데,
+    그 파일은 git에 사본이 없어 되살릴 수 없다. 같은 경로뿐 아니라 폴더가 들어올 자리의 파일, 파일이 들어올 자리의 폴더도 본다.
+    HEAD에서 새로 생기는 경로만 보면 된다. HEAD에 있는 경로는 추적 중이라 git이 커밋하지 않은 변경을 지켜 준다."""
+    r = subprocess.run(["git", "diff", "--name-status", "--no-renames", "-z", "HEAD", tree],
+                       cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        return None
+    fields = [field for field in r.stdout.split("\0") if field]
+    changes = dict(zip(fields[1::2], fields[0::2]))
+    added = [path for path, status in changes.items() if status == "A"]
+    in_the_way = []
+    for path in added:
+        spot = root / path
+        if spot.is_symlink() or spot.is_file():
+            in_the_way.append(path)
+        elif spot.is_dir():
+            # 폴더째 비켜야 파일을 둘 수 있다. 그 안에 git에 없는 파일이 있으면 그것이 지워진다.
+            listed = subprocess.run(["git", "--literal-pathspecs", "ls-files", "-z", "--others", "--", path],
+                                    cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if listed.returncode != 0:
+                return None
+            in_the_way += [entry for entry in listed.stdout.split("\0") if entry]
+        # 폴더가 들어올 자리에 파일이 있는가. HEAD에서 추적하던 파일이면 이번 merge가 지우는 경로로 changes에 있다.
+        parts = Path(path).parts
+        for depth in range(1, len(parts)):
+            parent = "/".join(parts[:depth])
+            spot = root / parent
+            if parent not in changes and (spot.is_symlink() or (spot.exists() and not spot.is_dir())):
+                in_the_way.append(parent)
+    return list(dict.fromkeys(in_the_way))
 
 
 def merge_phase(root: Path, name: str, worktree: Path, target: str,
@@ -370,13 +407,20 @@ def merge_phase(root: Path, name: str, worktree: Path, target: str,
     if is_merging(root):
         return "이 폴더에서 다른 merge가 진행 중이다. 그 merge를 끝내거나 취소한 뒤 다시 실행한다"
     # 브랜치 이름이 아니라 확인한 그 커밋을 합친다. 확인과 merge 사이에 브랜치에 커밋이 더 붙어도 들어오지 않는다.
-    conflicts, probe_error = merge_conflicts(root, target, head)
+    tree, conflicts, probe_error = merge_conflicts(root, target, head)
     if conflicts:
         return f"merge 충돌({', '.join(conflicts)}). feat-{name}를 직접 merge해 충돌을 푼 뒤 다시 실행한다"
     if probe_error:
         return f"merge를 미리 확인하지 못했다: {probe_error}"
+    in_the_way = local_files_in_the_way(root, tree)
+    if in_the_way is None:
+        return "merge가 이 폴더의 로컬 파일과 겹치는지 확인하지 못했다(git diff 실패). 저장소 상태를 확인한 뒤 다시 실행한다"
+    if in_the_way:
+        return (f"merge가 들여올 경로에 git에 없는 로컬 파일이 있다({', '.join(in_the_way)}). git이 무시하거나 추적하지 않는 "
+                "파일이라 덮어쓰거나 지우면 되살릴 수 없다. 그 파일을 옮기거나 지운 뒤 다시 실행한다")
     was_clean = not _git_out(root, "status", "--porcelain", "--untracked-files=no")
-    r = subprocess.run(["git", "merge", "--no-ff", "-m", MERGE_MSG.format(name=name), head],
+    # 미리 본 뒤에 무시되는 파일이 생길 수도 있다. git merge도 그것을 덮어쓰지 말고 멈추게 한다.
+    r = subprocess.run(["git", "merge", "--no-ff", "--no-overwrite-ignore", "-m", MERGE_MSG.format(name=name), head],
                        cwd=root, capture_output=True, text=True)
     if r.returncode == 0:
         return None
