@@ -203,6 +203,64 @@ class TestUncommittedPhaseFiles:
         assert rp.uncommitted_phase_files(repo, "a") == ["phases/a/step0.md"]
         assert rp.uncommitted_phase_files(repo, "b") == []
 
+    @staticmethod
+    def _with_fixed_ac(repo, ac_files=("tests/ac/test_a.py",), settings=None):
+        """phase a의 step이 ac_files를 고정 AC로 적었고, 그 파일과 설정까지 모두 커밋했다."""
+        (repo / "phases" / "a" / "index.json").write_text(json.dumps(
+            {"phase": "a", "steps": [{"step": 0, "name": "s", "ac_files": list(ac_files)}]}))
+        for rel in ac_files:
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text("def test_a():\n    assert True\n")
+        if settings is not None:
+            (repo / "harness.config.json").write_text(json.dumps(settings))
+        _git(repo, "add", "-A")
+        _commit(repo, "phases")
+
+    @pytest.mark.parametrize("staged", [False, True])
+    def test_uncommitted_assertion_in_a_fixed_acceptance_test_is_reported(self, repo, staged):
+        # worktree는 커밋된 AC를 받는다. 커밋하지 않은 새 단언은 돌지 않은 채 phase가 통과하고 사람 없이 합쳐진다.
+        self._with_fixed_ac(repo)
+        (repo / "tests" / "ac" / "test_a.py").write_text("def test_a():\n    assert answer() == 42\n")
+        if staged:
+            _git(repo, "add", "-A")
+        assert rp.uncommitted_phase_files(repo, "a") == ["tests/ac/test_a.py"]
+        assert rp.uncommitted_phase_files(repo, "b") == []
+
+    def test_new_file_under_a_fixed_folder_in_the_settings_is_reported(self, repo):
+        # AC 커맨드는 ac_files에 적지 않은 파일도 돌린다. 설정의 fixed_ac_paths 아래 새 파일은 모든 phase의 고정 AC다.
+        self._with_fixed_ac(repo, settings={"fixed_ac_paths": ["tests/shared/"]})
+        (repo / "tests" / "shared").mkdir(parents=True)
+        (repo / "tests" / "shared" / "test_new.py").write_text("def test_new():\n    assert False\n")
+        for name in ("a", "b"):
+            assert rp.uncommitted_phase_files(repo, name) == ["tests/shared/test_new.py"]
+
+    def test_fixed_folder_named_only_in_the_uncommitted_settings_is_also_checked(self, repo):
+        # 설정을 고치던 중이어도 사람이 지키려는 폴더다. 커밋된 설정만 보면 그 폴더의 커밋하지 않은 AC를 놓친다.
+        self._with_fixed_ac(repo, settings={})
+        (repo / "tests" / "shared").mkdir(parents=True)
+        (repo / "tests" / "shared" / "test_new.py").write_text("def test_new():\n    assert False\n")
+        (repo / "harness.config.json").write_text(json.dumps({"fixed_ac_paths": ["tests/shared/"]}))
+        assert "tests/shared/test_new.py" in rp.uncommitted_phase_files(repo, "b")
+
+    def test_fixed_acceptance_test_git_cannot_check_is_not_taken_for_committed(self, repo):
+        # 저장소 밖을 가리키는 경로처럼 git이 보지 못하는 값은 "커밋되지 않은 것이 없다"가 아니다.
+        self._with_fixed_ac(repo, ac_files=())
+        (repo / "phases" / "a" / "index.json").write_text(json.dumps(
+            {"phase": "a", "steps": [{"step": 0, "name": "s", "ac_files": ["../outside/test_a.py"]}]}))
+        _git(repo, "add", "-A")
+        _commit(repo, "outside")
+        assert rp.uncommitted_phase_files(repo, "a") is None
+        error = rp.start_phase({"dir": "a"}, repo, dry_run=True)
+        assert error and "확인하지 못했다" in error
+
+    def test_phase_with_an_uncommitted_fixed_acceptance_test_is_not_started(self, repo, capsys):
+        self._with_fixed_ac(repo)
+        (repo / "tests" / "ac" / "test_a.py").write_text("def test_a():\n    assert answer() == 42\n")
+        error = rp.start_phase({"dir": "a"}, repo, dry_run=True)
+        assert error and "커밋되지 않은" in error and "tests/ac/test_a.py" in error
+        assert "시작:" not in capsys.readouterr().out
+        assert rp.start_phase({"dir": "b"}, repo, dry_run=True) is None
+
 
 class TestCopyIgnoredIncludes:
     """새 worktree는 커밋된 파일만 갖는다. .worktreeinclude에 적힌, git이 무시하는 로컬 파일(.env 등)을 함께 가져간다."""
@@ -713,6 +771,60 @@ class TestMergePhase:
         assert (pipeline / "phases" / "index.json").read_text() == "{}"
 
     @staticmethod
+    def _phase_that_brings(root, files):
+        """phase a가 files를 커밋하고 리뷰를 통과해 끝났다. 이 폴더에서 무시되는 경로도 커밋한다(git add -f)."""
+        (root / ".gitignore").write_text("build/\nlogs\ncache/\n")
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "-m", "ignore rules")
+        wt = _start_work(root, "a", files)
+        _git(wt, "add", "-f", *files)
+        return _settle(root, "a")
+
+    @pytest.mark.parametrize("brought, local", [
+        ("build/out.txt", "build/out.txt"),   # 같은 경로의 무시되는 파일
+        ("logs/today.txt", "logs"),            # 폴더가 들어올 자리에 무시되는 파일
+        ("cache", "cache/blob.bin"),           # 파일이 들어올 자리에 무시되는 폴더
+    ])
+    def test_ignored_local_file_in_the_way_is_not_overwritten(self, pipeline, brought, local):
+        # git merge는 기본으로 들어오는 경로와 겹치는 무시되는 파일을 덮어쓰고 성공한다. 그 파일은 git에 사본이 없어 되살릴 수 없다.
+        wt = self._phase_that_brings(pipeline, {brought: "from a\n"})
+        (pipeline / local).parent.mkdir(parents=True, exist_ok=True)
+        (pipeline / local).write_text("precious, never committed\n")
+        before = _git(pipeline, "rev-parse", "HEAD")
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert error and local in error and "되살릴 수 없다" in error
+        assert (pipeline / local).read_text() == "precious, never committed\n"
+        assert _git(pipeline, "rev-parse", "HEAD") == before and not rp.is_merging(pipeline)
+
+    def test_untracked_local_file_in_the_way_is_named_and_kept(self, pipeline):
+        wt = self._phase_that_brings(pipeline, {"src/a.txt": "from a\n"})
+        (pipeline / "src").mkdir()
+        (pipeline / "src" / "a.txt").write_text("mine\n")
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert error and "src/a.txt" in error
+        assert (pipeline / "src" / "a.txt").read_text() == "mine\n"
+
+    def test_ignored_local_file_beside_what_the_merge_brings_is_kept_and_merged(self, pipeline):
+        # 같은 폴더에 있어도 들어오는 경로와 겹치지 않는 무시되는 파일은 걸리지 않는다(빌드 산출물마다 사람을 부르면 합치지 못한다).
+        wt = self._phase_that_brings(pipeline, {"build/out.txt": "from a\n"})
+        (pipeline / "build").mkdir()
+        (pipeline / "build" / "other.txt").write_text("local\n")
+        assert rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline)) is None
+        assert (pipeline / "build" / "out.txt").read_text() == "from a\n"
+        assert (pipeline / "build" / "other.txt").read_text() == "local\n"
+
+    def test_merge_itself_is_told_not_to_overwrite_ignored_files(self, pipeline, monkeypatch):
+        # 미리 확인한 뒤 merge하기 전에 무시되는 파일이 생길 수 있다. git merge도 덮어쓰지 않게 한다.
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a")
+        calls = []
+        real_run = subprocess.run
+        monkeypatch.setattr(rp.subprocess, "run", lambda args, **kw: calls.append(args) or real_run(args, **kw))
+        assert rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline)) is None
+        merges = [args for args in calls if args[:2] == ["git", "merge"]]
+        assert merges and all("--no-overwrite-ignore" in args for args in merges)
+
+    @staticmethod
     def _manual_merge_in_progress(root):
         """사람이 다른 브랜치를 손으로 합치다 충돌을 풀어 둔(아직 커밋하지 않은) 상태."""
         (root / "notes.txt").write_text("base\n")
@@ -910,6 +1022,23 @@ class TestMergePhase:
         wt, _, head = self._two_commit_phase(pipeline, {**PASSED, "risk_level": "critical", "risk_score": 80})
         rp.review.archive_result(_kept_review(earlier, head, "medium", 20), head)
         assert rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline)) is None
+
+    def test_wider_review_does_not_cover_a_phase_that_undoes_what_came_before_it(self, pipeline):
+        # 리뷰어는 두 끝을 견준 diff(앞선 시작..head)를 본다. phase가 그 사이(앞선 시작..phase 시작)의 변경을 되돌리면
+        # 넓은 diff에서는 서로 지워져 보이지 않는다. 그 되돌림은 아무도 보지 않았고 위험도에도 들어가지 않았다.
+        (pipeline / "limits.txt").write_text("max = 10\n")
+        _git(pipeline, "add", "-A")
+        _git(pipeline, "commit", "-q", "-m", "limits")
+        earlier = _git(pipeline, "rev-parse", "HEAD").strip()
+        (pipeline / "limits.txt").write_text("max = 3\n")
+        _git(pipeline, "commit", "-q", "-am", "tighten the limit")
+        _start_work(pipeline, "a", {"limits.txt": "max = 10\n", "src/a.txt": "a\n"})
+        wt = _settle(pipeline, "a", review={**PASSED, "risk_level": "critical", "risk_score": 80})
+        head = _git(wt, "rev-parse", "HEAD").strip()
+        rp.review.archive_result(_kept_review(earlier, head, "low", 2), head)
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert error and "범위" in error and "limits.txt" in error and f"{head}.json" in error
+        assert (pipeline / "limits.txt").read_text() == "max = 3\n" and not (pipeline / "src" / "a.txt").exists()
 
     def test_blocked_result_refuses_whatever_range_it_looked_at(self, pipeline):
         # 좁은 범위의 리뷰라도 차단으로 끝났으면 그 커밋에는 고칠 것이 남아 있다. 범위가 다르다는 이유보다 이것이 먼저다.

@@ -12,9 +12,11 @@
   위험도가 parallel.auto_merge_max_risk(기본 high) 이하인 phase뿐이다.
   고정 AC(step의 ac_files, 설정의 fixed_ac_paths 아래 파일)를 바꾼 phase는 리뷰를 통과했어도 합치지 않고 사람에게 넘긴다.
   합치기 전에 충돌을 메모리에서 먼저 확인하므로, 충돌하는 phase 때문에 이 폴더가 바뀌는 일은 없다.
+  merge가 들여올 경로에 git에 없는 로컬 파일(무시되는 파일 포함)이 있으면 덮어쓰지 않고 사람에게 넘긴다.
 --watch 없이는 한 번 띄우고 끝난다. 앞선 phase를 merge한 뒤 다시 실행하면 다음 묶음이 시작된다.
 
-worktree는 커밋된 내용으로 만들어진다. phases/ 파일이 커밋되지 않았으면 그 phase는 띄우지 않고 실패로 끝난다.
+worktree는 커밋된 내용으로 만들어진다. phases/ 파일이나 그 phase의 고정 AC(ac_files, fixed_ac_paths)가 커밋되지 않았으면
+그 phase는 띄우지 않고 실패로 끝난다.
 git이 무시하는 로컬 파일(.env 등)은 .worktreeinclude에 적힌 것만 새 worktree로 복사한다.
 worktree에서도 무시되는 파일만 복사한다. 무시 규칙이 커밋되지 않았거나 worktree에서는 추적 중인 파일은
 복사하면 그 phase의 커밋에 실리므로 복사하지 않고 알린다.
@@ -291,18 +293,54 @@ def is_merging(root: Path) -> bool:
 
 
 def merge_conflicts(root: Path, target: str, branch: str) -> tuple:
-    """(충돌 파일 목록, 확인하지 못한 이유). 실제로 합치기 전에 메모리에서 합쳐 본다(git merge-tree, git 2.38 이상).
-    이 폴더와 index를 건드리지 않으므로, 충돌하는 브랜치 때문에 진행 중인 작업이 흔들리지 않는다."""
+    """(합친 결과의 tree, 충돌 파일 목록, 확인하지 못한 이유). 실제로 합치기 전에 메모리에서 합쳐 본다
+    (git merge-tree, git 2.38 이상). 이 폴더와 index를 건드리지 않으므로, 충돌하는 브랜치 때문에 진행 중인 작업이 흔들리지 않는다.
+    tree는 충돌 없이 합쳐질 때만 준다(그 밖에는 빈 문자열)."""
     r = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", target, branch],
                        cwd=root, capture_output=True, text=True)
-    if r.returncode == 0:
-        return [], ""
     lines = r.stdout.splitlines()
-    files = lines[1:lines.index("")] if "" in lines else lines[1:]
+    if r.returncode == 0 and lines:
+        return lines[0].strip(), [], ""
+    files = (lines[1:lines.index("")] if "" in lines else lines[1:]) if r.returncode == 1 else []
     if files:
-        return files, ""
+        return "", files, ""
     detail = (r.stderr or r.stdout).strip().splitlines()
-    return [], detail[0] if detail else "git merge-tree 실패"
+    return "", [], detail[0] if detail else "git merge-tree 실패"
+
+
+def local_files_in_the_way(root: Path, tree: str) -> Optional[list]:
+    """합친 결과(tree)를 이 폴더에 풀면 덮어쓰거나 지워질, git에 없는 로컬 파일(무시되는 것과 추적하지 않는 것).
+    확인하지 못했으면 None.
+    merge-tree는 커밋끼리의 충돌만 본다. git merge는 들어오는 경로와 겹치는 무시되는 파일을 기본으로 덮어쓰고 성공하는데,
+    그 파일은 git에 사본이 없어 되살릴 수 없다. 같은 경로뿐 아니라 폴더가 들어올 자리의 파일, 파일이 들어올 자리의 폴더도 본다.
+    HEAD에서 새로 생기는 경로만 보면 된다. HEAD에 있는 경로는 추적 중이라 git이 커밋하지 않은 변경을 지켜 준다."""
+    r = subprocess.run(["git", "diff", "--name-status", "--no-renames", "-z", "HEAD", tree],
+                       cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        return None
+    fields = [field for field in r.stdout.split("\0") if field]
+    changes = dict(zip(fields[1::2], fields[0::2]))
+    added = [path for path, status in changes.items() if status == "A"]
+    in_the_way = []
+    for path in added:
+        spot = root / path
+        if spot.is_symlink() or spot.is_file():
+            in_the_way.append(path)
+        elif spot.is_dir():
+            # 폴더째 비켜야 파일을 둘 수 있다. 그 안에 git에 없는 파일이 있으면 그것이 지워진다.
+            listed = subprocess.run(["git", "--literal-pathspecs", "ls-files", "-z", "--others", "--", path],
+                                    cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if listed.returncode != 0:
+                return None
+            in_the_way += [entry for entry in listed.stdout.split("\0") if entry]
+        # 폴더가 들어올 자리에 파일이 있는가. HEAD에서 추적하던 파일이면 이번 merge가 지우는 경로로 changes에 있다.
+        parts = Path(path).parts
+        for depth in range(1, len(parts)):
+            parent = "/".join(parts[:depth])
+            spot = root / parent
+            if parent not in changes and (spot.is_symlink() or (spot.exists() and not spot.is_dir())):
+                in_the_way.append(parent)
+    return list(dict.fromkeys(in_the_way))
 
 
 def merge_phase(root: Path, name: str, worktree: Path, target: str,
@@ -343,6 +381,22 @@ def merge_phase(root: Path, name: str, worktree: Path, target: str,
             return (f"그 커밋의 리뷰 결과는 합치려는 범위와 다른 범위를 본 것이다(리뷰한 범위 {seen_from[:7]}..{head[:7]}, "
                     f"합치려는 범위 {start[:7]}..{head[:7]}). 차단 건수와 위험도가 이 phase 전체의 것이 아니다. "
                     f"{kept}을 확인하고 사람이 정한다")
+        if seen_from != start:
+            # 앞에서부터 본 리뷰는 두 끝을 견준 diff(seen_from..head)를 봤다. 그 사이(seen_from..start)에 바뀐 파일을
+            # 이 phase가 다시 고쳤다면, 리뷰어가 본 그 파일의 diff는 이 phase의 diff가 아니다(되돌린 변경은 서로 지워져
+            # 보이지 않는다). 그런 파일이 없을 때만 이 phase의 모든 변경이 리뷰어가 본 diff에 그대로 들어 있다.
+            # 겹치지 않는 앞쪽 변경은 더 본 것이라 위험도를 낮추지 않는다.
+            before = changed_between(root, seen_from, start, [])
+            during = changed_between(root, start, head, [])
+            if before is None or during is None:
+                return (f"그 커밋의 리뷰 결과({seen_from[:7]}..{head[:7]})가 합치려는 범위({start[:7]}..{head[:7]})의 "
+                        f"변경을 그대로 봤는지 확인하지 못했다(git diff 실패). {kept}을 확인하고 사람이 정한다")
+            overlap = [path for path in during if path in set(before)]
+            if overlap:
+                return (f"그 커밋의 리뷰 결과는 합치려는 범위보다 앞({seen_from[:7]})에서부터 본 것인데, 그 사이에 바뀐 파일을 "
+                        f"이 phase가 다시 고쳤다({', '.join(overlap)}). 리뷰어가 본 diff에서 그 파일의 변경은 이 phase의 "
+                        f"변경과 다르다(되돌린 변경은 보이지 않는다). 합치려는 범위({start[:7]}..{head[:7]})를 다시 "
+                        f"리뷰하거나 {kept}을 확인하고 사람이 정한다")
     # 고정 AC는 오케스트레이터가 먼저 써 두고 worker는 고치지 못하는 인수 테스트다. 이 phase의 커밋이 그것을 바꿨다면
     # (리뷰 수정 세션이 건너뛰기를 넣었다, 사람이 도중에 고쳤다) 통과한 AC는 처음 정한 그 AC가 아니다. 리뷰어는 읽기만
     # 하므로 놓칠 수 있고, 받아들일 변경인지는 여기서 가릴 수 없다. 누가 바꿨든 합치지 않고 사람에게 넘긴다.
@@ -370,13 +424,20 @@ def merge_phase(root: Path, name: str, worktree: Path, target: str,
     if is_merging(root):
         return "이 폴더에서 다른 merge가 진행 중이다. 그 merge를 끝내거나 취소한 뒤 다시 실행한다"
     # 브랜치 이름이 아니라 확인한 그 커밋을 합친다. 확인과 merge 사이에 브랜치에 커밋이 더 붙어도 들어오지 않는다.
-    conflicts, probe_error = merge_conflicts(root, target, head)
+    tree, conflicts, probe_error = merge_conflicts(root, target, head)
     if conflicts:
         return f"merge 충돌({', '.join(conflicts)}). feat-{name}를 직접 merge해 충돌을 푼 뒤 다시 실행한다"
     if probe_error:
         return f"merge를 미리 확인하지 못했다: {probe_error}"
+    in_the_way = local_files_in_the_way(root, tree)
+    if in_the_way is None:
+        return "merge가 이 폴더의 로컬 파일과 겹치는지 확인하지 못했다(git diff 실패). 저장소 상태를 확인한 뒤 다시 실행한다"
+    if in_the_way:
+        return (f"merge가 들여올 경로에 git에 없는 로컬 파일이 있다({', '.join(in_the_way)}). git이 무시하거나 추적하지 않는 "
+                "파일이라 덮어쓰거나 지우면 되살릴 수 없다. 그 파일을 옮기거나 지운 뒤 다시 실행한다")
     was_clean = not _git_out(root, "status", "--porcelain", "--untracked-files=no")
-    r = subprocess.run(["git", "merge", "--no-ff", "-m", MERGE_MSG.format(name=name), head],
+    # 미리 본 뒤에 무시되는 파일이 생길 수도 있다. git merge도 그것을 덮어쓰지 말고 멈추게 한다.
+    r = subprocess.run(["git", "merge", "--no-ff", "--no-overwrite-ignore", "-m", MERGE_MSG.format(name=name), head],
                        cwd=root, capture_output=True, text=True)
     if r.returncode == 0:
         return None
@@ -404,10 +465,43 @@ def describe_stuck_here(name: str, status: str) -> str:
             f"python3 scripts/execute.py {name}을 다시 실행한다")
 
 
-def uncommitted_phase_files(root: Path, name: str) -> list:
-    """이 phase를 띄우는 데 필요한데 커밋되지 않은 파일. worktree에는 커밋된 내용만 들어간다."""
-    r = subprocess.run(["git", "status", "--porcelain", "--", "phases/index.json", f"phases/{name}"],
+def _listed_paths(value) -> list:
+    """경로 목록으로 읽을 수 있는 값이면 그 경로들, 아니면 빈 목록. 글자 하나를 그대로 돌리면 엉뚱한 경로들을 본다."""
+    if not isinstance(value, list):
+        return []
+    return [path for path in value if isinstance(path, str) and path]
+
+
+def local_fixed_ac_paths(root: Path, name: str) -> list:
+    """이 폴더에 있는 그대로 읽은 이 phase의 고정 AC 경로: phases/<name>/index.json의 step별 ac_files와
+    harness.config.json의 fixed_ac_paths(커밋된 설정과 이 폴더의 설정 모두). 읽을 수 없는 파일은 건너뛴다
+    (정의가 깨졌으면 phase 자체가 돌지 못하고, merge_phase가 시작 커밋의 정의로 다시 본다)."""
+    paths = []
+    try:
+        steps = json.loads((root / "phases" / name / "index.json").read_text(encoding="utf-8")).get("steps")
+    except (OSError, ValueError, AttributeError):
+        steps = None
+    for step in steps if isinstance(steps, list) else []:
+        paths += _listed_paths(step.get("ac_files")) if isinstance(step, dict) else []
+    try:
+        local = json.loads((root / cfg.CONFIG_FILE.name).read_text(encoding="utf-8")).get("fixed_ac_paths")
+    except (OSError, ValueError, AttributeError):
+        local = None
+    # 고치던 중인 설정에만 적힌 폴더도 사람이 지키려는 폴더다. 커밋된 설정은 merge_phase가 쓰는 것이다.
+    paths += _listed_paths(local) + (configured_fixed_paths(root, "HEAD") or [])
+    return list(dict.fromkeys(paths))
+
+
+def uncommitted_phase_files(root: Path, name: str) -> Optional[list]:
+    """이 phase를 띄우는 데 필요한데 커밋되지 않은 파일(고치거나, stage만 했거나, 추적하지 않는 것). 확인하지 못했으면 None.
+    worktree에는 커밋된 내용만 들어간다. phase 정의뿐 아니라 고정 AC도 본다. 이미 추적 중인 AC 파일에 단언을 더하고
+    커밋하지 않으면 worktree는 옛 AC를 돌리고, 새 단언은 한 번도 돌지 않은 채 그 phase가 사람 없이 합쳐질 수 있다."""
+    paths = ["phases/index.json", f"phases/{name}", *local_fixed_ac_paths(root, name)]
+    # 경로는 적힌 글자 그대로 맞춘다(changed_between과 같다). `[id].test.tsx`를 패턴으로 읽으면 다른 파일을 본다.
+    r = subprocess.run(["git", "--literal-pathspecs", "status", "--porcelain", "--untracked-files=all", "--", *paths],
                        cwd=root, capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
     return [line[3:] for line in r.stdout.splitlines()]
 
 
@@ -502,6 +596,9 @@ def start_phase(phase: dict, root: Path, dry_run: bool = False) -> Optional[str]
     """phase 하나를 띄운다. 띄우지 못했으면 이유를 돌려준다."""
     name = phase["dir"]
     uncommitted = uncommitted_phase_files(root, name)
+    if uncommitted is None:
+        return ("phase 정의와 고정 AC가 커밋됐는지 확인하지 못했다(git status 실패: ac_files나 fixed_ac_paths가 "
+                "저장소 밖을 가리키는지 본다). 띄우지 않았다. 바로잡은 뒤 다시 실행한다")
     if uncommitted:
         return (f"커밋되지 않은 파일이 있어 띄우지 않았다({', '.join(uncommitted)}). "
                 "worktree에는 커밋된 내용만 들어간다. 커밋한 뒤 다시 실행한다")
