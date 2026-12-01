@@ -20,6 +20,7 @@ TAG_OBJECT = "e" * 40
 def _env(monkeypatch, tmp_path):
     monkeypatch.delenv(gate.SKIP_ENV, raising=False)
     monkeypatch.setattr(gate.review, "PASSED_FILE", tmp_path / "passed")
+    monkeypatch.setattr(gate.review, "RESULTS_DIR", tmp_path / "results")
     monkeypatch.setattr(gate.review, "DEFAULT_OUT", tmp_path / "latest.json")
 
 

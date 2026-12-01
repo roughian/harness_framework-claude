@@ -1697,6 +1697,32 @@ class TestPassedSurvivesRebase:
         rv.keep_result({"blocking": 1}, new_base, rebased)
         assert not rv.is_passed(new_base, rebased)
 
+    def test_blocked_result_of_a_commit_outweighs_the_pass_its_diff_had_in_another_worktree(self, tmp_path, monkeypatch):
+        # 다른 worktree에서 rebase 전 커밋이 같은 diff로 통과했다. 이 커밋을 조상이 아닌 기준으로 리뷰해 차단으로 끝나면
+        # 범위를 몰라 keep_result는 빈 시작을 받고, 그 patch-id 기록은 남는다. 그 기록만으로 통과가 되면 막힌 커밋이 push된다.
+        git = self._repo(tmp_path, monkeypatch)
+        base = git("rev-parse", "HEAD")
+        feature = self._commit(git, tmp_path, "f.py", "x = 1\n")
+        rv.record_passed(base, feature)
+        git("checkout", "-q", "-b", "other", base)
+        new_base = self._commit(git, tmp_path, "unrelated.py", "y = 2\n")
+        rebased = self._commit(git, tmp_path, "f.py", "x = 1\n")
+        rv.keep_result({"blocking": 1}, "", rebased)
+        assert not rv.is_passed(new_base, rebased)
+        # 옛 커밋 자신의 통과는 그대로다. 막힌 것은 이 커밋의 결과다.
+        assert rv.is_passed(base, feature)
+
+    def test_commit_that_passes_after_being_blocked_is_passed_again(self, tmp_path, monkeypatch):
+        git = self._repo(tmp_path, monkeypatch)
+        base = git("rev-parse", "HEAD")
+        rv.record_passed(base, self._commit(git, tmp_path, "f.py", "x = 1\n"))
+        git("checkout", "-q", "-b", "other", base)
+        new_base = self._commit(git, tmp_path, "unrelated.py", "y = 2\n")
+        rebased = self._commit(git, tmp_path, "f.py", "x = 1\n")
+        rv.keep_result({"blocking": 1}, "", rebased)
+        rv.keep_result({"blocking": 0}, new_base, rebased)
+        assert rv.is_passed(new_base, rebased)
+
     def test_changed_diff_after_rebase_is_not_passed(self, tmp_path, monkeypatch):
         git = self._repo(tmp_path, monkeypatch)
         base = git("rev-parse", "HEAD")

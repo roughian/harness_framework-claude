@@ -677,7 +677,19 @@ def is_passed(base: str, head: str) -> bool:
         if len(parts) >= 2 and parts[1] == head and (parts[0] == base or is_ancestor(parts[0], base)):
             return True
     patch_ids = {parts[2] for parts in records if len(parts) == 3}
-    return bool(patch_ids) and range_patch_id(base, head) in patch_ids
+    if not patch_ids or _is_blocked(head):
+        return False
+    return range_patch_id(base, head) in patch_ids
+
+
+def _is_blocked(head: str) -> bool:
+    """head의 가장 최근 보관 결과가 차단인가. 그러면 다른 커밋의 통과 기록(patch-id)으로 이 커밋을 통과시키지 않는다.
+    차단으로 끝난 리뷰가 patch-id 기록을 지우는 쪽으로 막을 수는 없다: 기준이 조상이 아니면 리뷰한 범위를 몰라 지울
+    patch-id를 셀 수 없고, push가 셀 범위(원격 head, main과의 merge-base …)도 미리 알 수 없다. 그 기록은 rebase 전
+    커밋 자신의 통과이기도 해서 지우면 그 커밋까지 통과를 잃는다. 이 커밋의 결과를 보는 쪽이 범위와 상관없이 맞다.
+    keep_result는 차단 결과를 통과 기록을 지운 뒤에 보관하고, 다음 통과는 보관한 뒤에 기록하므로 순서도 어긋나지 않는다."""
+    result = load_result(head)
+    return bool(result) and result.get("blocking") != 0
 
 
 def archive_result(result: dict, head: str):
