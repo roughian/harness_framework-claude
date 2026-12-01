@@ -232,6 +232,9 @@ case "$NAME" in
         # 여러 crate가 함께 쓰는 테스트는 crate 밖(../shared/api.rs)에 있을 수 있고, 링크일 수도 있다.
         # 링크를 모두 푼 실제 파일이 프로젝트 안의 일반 파일이면 센다. 글자로 본 경로는 믿지 않는다:
         # 저장소 안의 이름이 밖을 가리키는 링크일 수 있고, 링크 뒤의 `..`는 링크 대상의 위로 간다.
+        # 먼저 적힌 경로 그대로 열리는 일반 파일인지 본다(운영체제가 링크를 따라가 판정한다). 아래에서 푼 경로만 보면,
+        # 대상 끝에 `/`가 붙어 열리지 않는 링크도 이름을 다듬는 사이에 멀쩡한 파일로 보인다.
+        [ -f "$1/$declared" ] || continue
         real=$(real_file "$1/$declared") || continue
         real_root=$(cd -P "$PROJECT_ROOT" 2>/dev/null && pwd -P) || continue
         case "$real" in

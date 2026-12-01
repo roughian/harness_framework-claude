@@ -368,6 +368,14 @@ def test_rust_declared_test_linked_to_a_file_inside_the_project_counts(project, 
     assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
 
 
+def test_rust_declared_test_link_that_cannot_be_opened_does_not_count(project, crate):
+    # 대상 끝에 `/`가 붙은 링크는 일반 파일을 폴더로 열려고 해 열리지 않는다. cargo도 그 테스트를 읽지 못한다.
+    _touch(project, f"{crate}/integration/real_api.rs")
+    (project / crate / "integration" / "api.rs").symlink_to("real_api.rs/")
+    _manifest(project, crate, '[[test]]\nname = "api"\npath = "integration/api.rs"\n')
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+
+
 def test_rust_declared_test_link_that_goes_in_circles_does_not_count(project, crate):
     (project / crate / "integration").mkdir()
     (project / crate / "integration" / "api.rs").symlink_to("api.rs")
