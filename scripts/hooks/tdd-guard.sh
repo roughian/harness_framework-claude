@@ -200,7 +200,7 @@ case "$NAME" in
     TEST_MARK='#!?\[cfg\(test\)\]'
 
     # declared_rust_test_exists <crate 폴더>: Cargo.toml의 [[test]] 표가 가리키는 .rs 파일 가운데 실제로 있는 것이 있으면 성공.
-    # path를 적지 않은 표는 tests/<name>.rs 다. 다른 표([[bench]]·[[example]]·[[bin]]·[lib])의 path는 테스트가 아니다.
+    # path를 적지 않은 표는 tests/<name>.rs 나 tests/<name>/main.rs 다. 다른 표([[bench]]·[[example]]·[[bin]]·[lib])의 path는 테스트가 아니다.
     # crate 밖을 가리키는 경로(절대 경로, ..)는 세지 않는다.
     declared_rust_test_exists() {
       local declared
@@ -224,7 +224,7 @@ $(awk '
   function flush() {
     if (in_test) {
       if (path != "") print path
-      else if (name != "") print "tests/" name ".rs"
+      else if (name != "") { print "tests/" name ".rs"; print "tests/" name "/main.rs" }
     }
     path = ""; name = ""
   }

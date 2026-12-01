@@ -592,6 +592,10 @@ def launch(phase: dict, root: Path) -> None:
     print(f"  {name}: 백그라운드 실행, 로그 {log}")
 
 
+class NotCommitted(str):
+    """phase를 띄우지 못한 이유 가운데, 커밋만 하면 풀리는 것. --watch는 이 phase를 포기하지 않고 다음에 다시 본다."""
+
+
 def start_phase(phase: dict, root: Path, dry_run: bool = False) -> Optional[str]:
     """phase 하나를 띄운다. 띄우지 못했으면 이유를 돌려준다."""
     name = phase["dir"]
@@ -600,8 +604,8 @@ def start_phase(phase: dict, root: Path, dry_run: bool = False) -> Optional[str]
         return ("phase 정의와 고정 AC가 커밋됐는지 확인하지 못했다(git status 실패: ac_files나 fixed_ac_paths가 "
                 "저장소 밖을 가리키는지 본다). 띄우지 않았다. 바로잡은 뒤 다시 실행한다")
     if uncommitted:
-        return (f"커밋되지 않은 파일이 있어 띄우지 않았다({', '.join(uncommitted)}). "
-                "worktree에는 커밋된 내용만 들어간다. 커밋한 뒤 다시 실행한다")
+        return NotCommitted(f"커밋되지 않은 파일이 있어 띄우지 않았다({', '.join(uncommitted)}). "
+                            "worktree에는 커밋된 내용만 들어간다. 커밋한 뒤 다시 실행한다")
     print(f"시작: {name} (../wt-{name}, feat-{name})")
     if dry_run:
         return None
@@ -678,6 +682,8 @@ def watch(root: Path, limit: int, poll_sec: float = WATCH_POLL_SEC,
     index = read_index(root)
     print_plan(index, limit, stuck_phases(launched_states(root, index)))
     problems, merged, started_at = {}, [], {}
+    # 커밋되지 않은 파일 때문에 이번에 띄우지 못한 phase(다음에 다시 본다)와, 그것을 이미 알린 phase.
+    held, announced = {}, set()
     # 이번 실행에서 merge를 시도한 phase. 합쳤는데도 이 폴더의 index에 끝난 것으로 적히지 않는 phase는 계속
     # "끝나서 merge를 기다리는" 것으로 보인다. 같은 phase를 다시 시도하지 않아야 아래의 되풀이가 끝난다.
     tried = set()
@@ -706,21 +712,34 @@ def watch(root: Path, limit: int, poll_sec: float = WATCH_POLL_SEC,
         is_starting = lambda name: now - started_at.get(name, float("-inf")) < LAUNCH_GRACE_SEC
         running = {name for name, (_, state) in states.items()
                    if state == RUNNING or (state == STALLED and is_starting(name))}
-        ready, waiting = ready_phases(index, running, limit, frozenset((set(states) - running) | set(problems)))
+        ready, waiting = ready_phases(index, running, limit,
+                                      frozenset((set(states) - running) | set(problems) | set(held)))
         is_start_failed = False
         for phase in ready:
             name = phase["dir"]
             error = start_phase(phase, root)
-            if error:
+            if isinstance(error, NotCommitted):
+                # 커밋하면 풀린다. --watch가 도는 동안 오케스트레이터가 다음 계획과 인수 테스트를 쓰고 있을 수 있다.
+                # problems에 넣으면 커밋한 뒤에도 이번 실행에서는 다시 띄우지 않는다. 한 번 기다린 뒤 다시 본다.
+                held[name] = error
+                is_start_failed = True
+                if name not in announced:
+                    announced.add(name)
+                    print(f"띄우지 못함: {name} (커밋을 기다린다. 커밋되면 띄우고, 이유는 끝날 때 모아 알린다)")
+            elif error:
                 problems[name] = error
                 is_start_failed = True
                 print(f"띄우지 못함: {name} (이유는 끝날 때 모아 알린다)")
             else:
+                held.pop(name, None)
                 started_at[name] = _clock()
                 running.add(name)
         if running:
             sleep(poll_sec)
+            held.clear()
         elif not is_start_failed:
+            # 돌고 있는 것이 없으면 기다려도 커밋해 줄 일이 끝나지 않는다. 아직 커밋되지 않은 phase는 사람에게 남긴다.
+            problems.update(held)
             break
         # 띄우지 못한 phase가 비운 자리에 다른 phase가 들어갈 수 있다. 기다리지 않고 다시 고른다
         # (띄우지 못한 phase는 problems에 들어가 다시 고르지 않으므로 이 되풀이는 끝난다).

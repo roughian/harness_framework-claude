@@ -1294,6 +1294,42 @@ class TestWatch:
         assert "merge됨(2): a, b" in out and "내 결정 필요(2)" in out
         assert out.count("merge했는데") == 2 and "merge한 뒤 다시 실행" not in out
 
+    def test_phase_held_back_by_uncommitted_files_starts_once_they_are_committed(self, pipeline, monkeypatch):
+        # --watch가 도는 동안 오케스트레이터는 다음 계획과 인수 테스트를 쓰고 커밋한다. 아직 커밋 전이라 못 띄운 phase를
+        # 이번 실행 내내 빼 두면, 커밋한 뒤에도 뜨지 않는다.
+        (pipeline / "phases" / "b" / "note.md").write_text("draft\n")
+
+        def launch(phase, root):
+            name = phase["dir"]
+            self.started.append(name)
+            _start_work(root, name)
+            if name == "a":
+                self.alive.add("a")          # a는 얼마 동안 돈다
+            else:
+                _settle(root, name)
+
+        def nap(seconds):
+            self.naps.append(seconds)
+            assert len(self.naps) < 10, "끝나지 않는다"
+            if len(self.naps) == 1:
+                _git(pipeline, "add", "-A")
+                _git(pipeline, "commit", "-q", "-m", "plan: b note")
+            if len(self.naps) == 2:
+                _settle(pipeline, "a")
+                self.alive.clear()
+        monkeypatch.setattr(rp, "launch", launch)
+        assert rp.watch(pipeline, 3, 0, sleep=nap) == 0
+        assert sorted(self.started) == ["a", "b", "c"]
+        assert _statuses(pipeline) == {"a": "completed", "b": "completed", "c": "completed"}
+
+    def test_phase_still_uncommitted_when_nothing_else_runs_is_left_for_a_person(self, pipeline, capsys):
+        (pipeline / "phases" / "b" / "note.md").write_text("draft\n")
+        assert self._watch(pipeline) == 1
+        assert "b" not in self.started and _statuses(pipeline)["a"] == "completed"
+        out = capsys.readouterr().out
+        assert "커밋되지 않은" in out and "phases/b/note.md" in out
+        assert out.count("띄우지 못함: b") == 1
+
     def test_stuck_phase_is_left_for_a_person_and_the_rest_goes_on(self, pipeline, capsys):
         self.outcome["a"] = {"status": "blocked", "review": {**PASSED, "blocking": 2}}
         assert self._watch(pipeline) == 1

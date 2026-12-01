@@ -340,6 +340,15 @@ def test_rust_declared_test_without_a_path_is_looked_up_by_its_name(project, cra
     assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
 
 
+def test_rust_declared_test_without_a_path_may_live_in_its_own_folder(project, crate):
+    # path를 적지 않은 [[test]]는 tests/<name>.rs 이거나 tests/<name>/main.rs 다.
+    _manifest(project, crate, "[package]\nname = 'core'\nautotests = false\n\n[[test]]\nname = 'cli'\n")
+    _touch(project, f"{crate}/tests/cli/helper.rs")
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+    _touch(project, f"{crate}/tests/cli/main.rs")
+    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
+
+
 @pytest.mark.parametrize("setting", ["autotests = false", "autotests=false  # 직접 적는다", 'name = "core"\nautotests = false'])
 def test_rust_tests_cargo_was_told_not_to_find_do_not_count(project, crate, setting):
     # autotests = false 면 cargo는 tests/ 를 스스로 찾지 않는다. [[test]]에 적은 것만 돈다.
