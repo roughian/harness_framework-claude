@@ -401,6 +401,24 @@ def test_rust_declared_test_without_a_path_is_looked_up_by_its_name(project, cra
     assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
 
 
+def test_rust_declared_test_that_is_switched_off_does_not_count(project, crate):
+    # test = false 인 대상은 cargo test가 돌리지 않는다.
+    _touch(project, f"{crate}/integration/api.rs")
+    _manifest(project, crate, '[[test]]\nname = "api"\npath = "integration/api.rs"\ntest = false\n')
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+    _manifest(project, crate, '[[test]]\nname = "api"\npath = "integration/api.rs"\ntest = true\n')
+    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
+
+
+def test_rust_table_names_written_with_spaces_are_read(project, crate):
+    # TOML은 [[ test ]], [ package ] 처럼 써도 같은 표다.
+    _touch(project, f"{crate}/integration/api.rs", f"{crate}/tests/parse.rs")
+    _manifest(project, crate, '[ package ]\nautotests = false\n')
+    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
+    _manifest(project, crate, '[ package ]\nautotests = false\n\n[[ test ]]\nname = "api"\npath = "integration/api.rs"\n')
+    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
+
+
 def test_rust_declared_test_without_a_path_may_live_in_its_own_folder(project, crate):
     # path를 적지 않은 [[test]]는 tests/<name>.rs 이거나 tests/<name>/main.rs 다.
     _manifest(project, crate, "[package]\nname = 'core'\nautotests = false\n\n[[test]]\nname = 'cli'\n")

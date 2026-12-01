@@ -672,9 +672,11 @@ def is_passed(base: str, head: str) -> bool:
     커밋이 같지 않아도 변경 내용(patch-id)이 같으면 통과로 본다. rebase 뒤 같은 diff를 다시 리뷰하지 않기 위해서다."""
     if not PASSED_FILE.exists():
         return False
-    records = [line.split() for line in PASSED_FILE.read_text().splitlines()]
+    # 커밋만 본 리뷰의 기록만 쓴다(_is_vouched). 그렇지 않은 기록은 없는 것으로 보아 커밋 전체를 다시 리뷰하게 한다.
+    records = [parts for parts in (line.split() for line in PASSED_FILE.read_text().splitlines())
+               if len(parts) >= 2 and _is_vouched(parts[1])]
     for parts in records:
-        if len(parts) >= 2 and parts[1] == head and (parts[0] == base or is_ancestor(parts[0], base)):
+        if parts[1] == head and (parts[0] == base or is_ancestor(parts[0], base)):
             return True
     patch_ids = {parts[2] for parts in records if len(parts) == 3}
     if not patch_ids or _is_blocked(head):
@@ -705,6 +707,15 @@ def _set_blocked(patch_id: str, is_blocked: bool) -> None:
     tmp = _blocked_file().with_name(_blocked_file().name + ".tmp")
     tmp.write_text("".join(f"{line}\n" for line in sorted(blocked)))
     os.replace(tmp, _blocked_file())
+
+
+def _is_vouched(head: str) -> bool:
+    """head의 통과 기록을 믿어도 되는가. 보관된 결과가 '커밋만 봤다'(committed_only)고 말할 때만 믿는다.
+    그 표시를 남기기 전의 버전은 커밋되지 않은 변경을 본 리뷰에서 이어진 검증 리뷰의 통과도 기록했다. 그런 기록으로
+    통과시키면 로컬 수정에 가려진 채 리뷰된 커밋이 pre-push를 리뷰 없이 지난다. 표시가 없는 옛 결과의 기록은 쓰지 않고
+    한 번 다시 리뷰해 새 기록으로 바꾼다. 보관된 결과가 아예 없는 기록(record_passed만 남긴 것)은 그대로 믿는다."""
+    result = load_result(head)
+    return result is None or result.get("committed_only") is True
 
 
 def _is_blocked(head: str) -> bool:

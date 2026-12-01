@@ -801,6 +801,14 @@ class TestFinalizePush:
         executor._finalize(_merged())
         assert any(c[0] == "push" for c in git_log)
 
+    def test_review_that_could_not_be_recorded_as_passed_is_not_pushed(self, executor, git_log, capsys):
+        # execute.py의 push는 pre-push 리뷰를 건너뛴다. 통과로 남기지 못한 리뷰(커밋되지 않은 변경에서 이어진 사슬)까지
+        # 보내면 커밋 전체를 본 리뷰 없이 원격에 올라간다.
+        executor._auto_push = True
+        executor._finalize({**_merged(), "committed_only": False})
+        assert not any(c[0] == "push" for c in git_log)
+        assert "push를 생략" in capsys.readouterr().out
+
     def test_no_review_pushes(self, executor, git_log):
         executor._auto_push = True
         executor._finalize(None)

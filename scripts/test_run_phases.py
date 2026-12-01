@@ -667,7 +667,7 @@ def _settle(root, name, status="completed", review=PASSED, recorded=None, archiv
 
 def _kept_review(base, head, level="low", score=10, blocking=0):
     """리뷰가 커밋의 결과로 보관하는 것(review.run_review). 어느 커밋을 기준으로 본 결과인지가 함께 남는다."""
-    return {"base": base, "base_commit": base, "head": head, "blocking": blocking,
+    return {"base": base, "base_commit": base, "head": head, "blocking": blocking, "committed_only": True,
             "risk": {"level": level, "score": score}}
 
 
@@ -961,7 +961,7 @@ class TestMergePhase:
         _git(other, "add", "-A")
         _git(other, "commit", "-q", "-m", "the same change on another branch")
         sibling = _git(other, "rev-parse", "HEAD").strip()
-        rp.review.archive_result({"base": sibling, "base_commit": sibling, "head": head, "blocking": 0,
+        rp.review.archive_result({"base": sibling, "base_commit": sibling, "head": head, "blocking": 0, "committed_only": True,
                                   "risk": {"level": "low", "score": 2}}, head)
         error = rp.merge_phase(pipeline, "a", wt, target)
         assert error and "범위" in error
@@ -972,17 +972,17 @@ class TestMergePhase:
         wt, middle, head = self._two_commit_phase(pipeline)
         target = rp.current_branch(pipeline)
         start = _git(pipeline, "merge-base", target, head).strip()
-        rp.review.archive_result({"base": "main", "head": head, "blocking": 0, "range_start": middle,
+        rp.review.archive_result({"base": "main", "head": head, "blocking": 0, "committed_only": True, "range_start": middle,
                                   "risk": {"level": "low", "score": 2}}, head)
         assert "범위" in rp.merge_phase(pipeline, "a", wt, target)
-        rp.review.archive_result({"base": "main", "head": head, "blocking": 0, "range_start": start,
+        rp.review.archive_result({"base": "main", "head": head, "blocking": 0, "committed_only": True, "range_start": start,
                                   "risk": {"level": "low", "score": 2}}, head)
         assert rp.merge_phase(pipeline, "a", wt, target) is None
 
     def test_review_that_does_not_say_which_commit_it_started_from_is_left_for_a_person(self, pipeline):
         # 브랜치 이름만 남은 결과는 그때 어디서부터 봤는지 말해 주지 못한다(브랜치는 그 뒤에 움직인다).
         wt, _, head = self._two_commit_phase(pipeline)
-        rp.review.archive_result({"base": rp.current_branch(pipeline), "head": head, "blocking": 0,
+        rp.review.archive_result({"base": rp.current_branch(pipeline), "head": head, "blocking": 0, "committed_only": True,
                                   "risk": {"level": "low", "score": 5}}, head)
         error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
         assert error and "범위" in error and f"{head}.json" in error
@@ -1010,7 +1010,7 @@ class TestMergePhase:
         # 기준 커밋을 따로 남기기 전의 결과다. worktree로 띄운 phase는 base가 시작 커밋의 해시라 범위를 알 수 있다.
         wt, _, head = self._two_commit_phase(pipeline)
         start = _git(pipeline, "rev-parse", "HEAD").strip()
-        rp.review.archive_result({"base": start, "head": head, "blocking": 0, "risk": {"level": "low", "score": 5}}, head)
+        rp.review.archive_result({"base": start, "head": head, "blocking": 0, "committed_only": True, "risk": {"level": "low", "score": 5}}, head)
         assert rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline)) is None
 
     def test_review_of_a_wider_range_covers_the_phase(self, pipeline):

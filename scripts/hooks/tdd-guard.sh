@@ -251,13 +251,16 @@ $(awk '
     return end > 1 ? substr(line, 1, end - 1) : ""
   }
   function flush() {
-    if (in_test) {
+    # test = false 인 대상은 cargo test가 돌리지 않는다.
+    if (in_test && !is_off) {
       if (path != "") print path
       else if (name != "") { print "tests/" name ".rs"; print "tests/" name "/main.rs" }
     }
-    path = ""; name = ""
+    path = ""; name = ""; is_off = 0
   }
-  /^[[:space:]]*\[/ { flush(); in_test = ($0 ~ /^[[:space:]]*\[\[test\]\][[:space:]]*(#.*)?$/); next }
+  # TOML은 대괄호 안팎의 공백을 허용한다: [[ test ]]
+  /^[[:space:]]*\[/ { flush(); in_test = ($0 ~ /^[[:space:]]*\[\[[[:space:]]*test[[:space:]]*\]\][[:space:]]*(#.*)?$/); next }
+  in_test && /^[[:space:]]*test[[:space:]]*=[[:space:]]*false[[:space:]]*(#.*)?$/ { is_off = 1 }
   in_test && /^[[:space:]]*path[[:space:]]*=/ { path = value($0) }
   in_test && /^[[:space:]]*name[[:space:]]*=/ { name = value($0) }
   END { flush() }
@@ -270,7 +273,7 @@ DECLARED
     # [[test]]에 적은 것만 돌린다.
     rust_autotests_off() {
       awk '
-        /^[[:space:]]*\[/ { in_package = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*(#.*)?$/); next }
+        /^[[:space:]]*\[/ { in_package = ($0 ~ /^[[:space:]]*\[[[:space:]]*package[[:space:]]*\][[:space:]]*(#.*)?$/); next }
         in_package && /^[[:space:]]*autotests[[:space:]]*=[[:space:]]*false[[:space:]]*(#.*)?$/ { found = 1 }
         END { exit found ? 0 : 1 }
       ' "$1/Cargo.toml" 2>/dev/null

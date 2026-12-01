@@ -1161,6 +1161,8 @@ class StepExecutor:
             if r.returncode == 0:
                 print(f"  ✓ {msg}")
         self._record_progress("completed")
+        # 리뷰는 차단 0건으로 끝났지만 통과로 남길 수 없는 경우. 이때는 push도 하지 않는다.
+        is_pass_withheld = False
         if review_result and not review_result["blocking"]:
             # 완료 표시·PROGRESS 커밋까지 리뷰 통과로 기록해 pre-push가 같은 범위를 다시 리뷰하지 않게 한다.
             # 범위는 리뷰가 기준으로 삼은 그 커밋에서 구한다. 브랜치 이름으로 다시 구하면, 리뷰 뒤에 그 브랜치가
@@ -1171,10 +1173,12 @@ class StepExecutor:
             # 범위의 리뷰다. 조상이 아니면(기준 브랜치가 따로 나아갔다) 무엇을 봤는지 범위로 말할 수 없어 통과로 남기지 않는다.
             if review_result.get("committed_only") is not True:
                 # 검증 리뷰는 수정분만 본다. 첫 리뷰가 커밋되지 않은 변경을 본 사슬이면 커밋 전체를 본 리뷰가 없다.
+                is_pass_withheld = True
                 print("  ! 이 리뷰는 커밋되지 않은 변경을 본 리뷰에서 이어진 것이라 통과 기록을 남기지 않습니다. "
                       "작업 폴더에 커밋되지 않은 변경이 없는 상태에서 이 phase를 다시 실행해 커밋 전체를 리뷰해야 통과로 남습니다"
                       "(--watch는 이 phase를 합치지 않습니다).")
             elif self._run_git("merge-base", "--is-ancestor", base, head).returncode != 0:
+                is_pass_withheld = True
                 print("  ! 리뷰 기준이 이 브랜치의 조상이 아니어서 통과 기록을 남기지 않습니다. "
                       "기준 브랜치를 이 브랜치에 합친 뒤 다시 리뷰해야 통과로 남습니다(--watch는 이 phase를 합치지 않습니다).")
             else:
@@ -1182,7 +1186,10 @@ class StepExecutor:
                 review.keep_result(review_result, self._run_git("merge-base", base, head).stdout.strip(), head)
 
         risk = (review_result or {}).get("risk", {}).get("level")
-        if self._auto_push and risk in self.PUSH_BLOCKED_RISK_LEVELS:
+        if self._auto_push and is_pass_withheld:
+            # execute.py의 push는 pre-push 리뷰를 건너뛴다(이미 리뷰했다는 전제). 통과로 남기지 못한 리뷰는 그 전제가 아니다.
+            print("  ⚠ 통과 기록을 남기지 못해 push를 생략합니다. 위 안내대로 다시 리뷰한 뒤 직접 push하세요.")
+        elif self._auto_push and risk in self.PUSH_BLOCKED_RISK_LEVELS:
             print(f"  ⚠ risk {risk} — push 생략. 사람이 review.json 확인 후 직접 push하세요.")
         elif self._auto_push:
             branch = f"feat-{self._phase_name}"

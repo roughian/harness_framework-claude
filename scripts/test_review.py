@@ -1532,11 +1532,21 @@ class TestStatusAndCache:
         rv.record_passed("b" * 40, HEAD_SHA)
         assert [line.split()[:2] for line in rv.PASSED_FILE.read_text().splitlines()] == [["b" * 40, HEAD_SHA]]
 
+    @pytest.mark.parametrize("mark", [{}, {"committed_only": False}])
+    def test_pass_record_of_a_review_that_does_not_say_it_saw_commits_only_is_not_used(self, mark):
+        # 그 표시를 남기기 전의 버전은 커밋되지 않은 변경에서 이어진 검증 리뷰의 통과도 기록했다. 그런 기록으로는
+        # pre-push를 건너뛰지 않는다. 한 번 다시 리뷰하면 새 기록으로 바뀐다.
+        rv.keep_result({"blocking": 0, **mark}, "b" * 40, HEAD_SHA)
+        assert not rv.is_passed("b" * 40, HEAD_SHA)
+        rv.keep_result({"blocking": 0, "committed_only": True}, "b" * 40, HEAD_SHA)
+        assert rv.is_passed("b" * 40, HEAD_SHA)
+
     def test_keeping_a_passing_result_records_the_range_it_was_given(self):
-        rv.keep_result({"blocking": 0}, "b" * 40, HEAD_SHA)
-        rv.keep_result({"blocking": 0}, "b" * 40, HEAD_SHA)  # 같은 범위를 다시 남겨도 줄이 늘지 않는다
+        passing = {"blocking": 0, "committed_only": True}
+        rv.keep_result(passing, "b" * 40, HEAD_SHA)
+        rv.keep_result(passing, "b" * 40, HEAD_SHA)  # 같은 범위를 다시 남겨도 줄이 늘지 않는다
         # 어디서부터 본 결과인지가 함께 남는다. 읽는 쪽이 기준 커밋에서 다시 셈하지 않아도 된다.
-        assert rv.load_result(HEAD_SHA) == {"blocking": 0, "range_start": "b" * 40}
+        assert rv.load_result(HEAD_SHA) == {**passing, "range_start": "b" * 40}
         assert rv.is_passed("b" * 40, HEAD_SHA)
         assert [line.split()[:2] for line in rv.PASSED_FILE.read_text().splitlines()] == [["b" * 40, HEAD_SHA]]
 
