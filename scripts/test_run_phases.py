@@ -965,6 +965,23 @@ class TestMergePhase:
         rp.review.archive_result(_kept_review(earlier, head, "medium", 20), head)
         assert rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline)) is None
 
+    def test_wider_review_does_not_cover_a_phase_that_undoes_what_came_before_it(self, pipeline):
+        # 리뷰어는 두 끝을 견준 diff(앞선 시작..head)를 본다. phase가 그 사이(앞선 시작..phase 시작)의 변경을 되돌리면
+        # 넓은 diff에서는 서로 지워져 보이지 않는다. 그 되돌림은 아무도 보지 않았고 위험도에도 들어가지 않았다.
+        (pipeline / "limits.txt").write_text("max = 10\n")
+        _git(pipeline, "add", "-A")
+        _git(pipeline, "commit", "-q", "-m", "limits")
+        earlier = _git(pipeline, "rev-parse", "HEAD").strip()
+        (pipeline / "limits.txt").write_text("max = 3\n")
+        _git(pipeline, "commit", "-q", "-am", "tighten the limit")
+        _start_work(pipeline, "a", {"limits.txt": "max = 10\n", "src/a.txt": "a\n"})
+        wt = _settle(pipeline, "a", review={**PASSED, "risk_level": "critical", "risk_score": 80})
+        head = _git(wt, "rev-parse", "HEAD").strip()
+        rp.review.archive_result(_kept_review(earlier, head, "low", 2), head)
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert error and "범위" in error and "limits.txt" in error and f"{head}.json" in error
+        assert (pipeline / "limits.txt").read_text() == "max = 3\n" and not (pipeline / "src" / "a.txt").exists()
+
     def test_blocked_result_refuses_whatever_range_it_looked_at(self, pipeline):
         # 좁은 범위의 리뷰라도 차단으로 끝났으면 그 커밋에는 고칠 것이 남아 있다. 범위가 다르다는 이유보다 이것이 먼저다.
         wt, middle, head = self._two_commit_phase(pipeline)

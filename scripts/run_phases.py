@@ -380,6 +380,22 @@ def merge_phase(root: Path, name: str, worktree: Path, target: str,
             return (f"그 커밋의 리뷰 결과는 합치려는 범위와 다른 범위를 본 것이다(리뷰한 범위 {seen_from[:7]}..{head[:7]}, "
                     f"합치려는 범위 {start[:7]}..{head[:7]}). 차단 건수와 위험도가 이 phase 전체의 것이 아니다. "
                     f"{kept}을 확인하고 사람이 정한다")
+        if seen_from != start:
+            # 앞에서부터 본 리뷰는 두 끝을 견준 diff(seen_from..head)를 봤다. 그 사이(seen_from..start)에 바뀐 파일을
+            # 이 phase가 다시 고쳤다면, 리뷰어가 본 그 파일의 diff는 이 phase의 diff가 아니다(되돌린 변경은 서로 지워져
+            # 보이지 않는다). 그런 파일이 없을 때만 이 phase의 모든 변경이 리뷰어가 본 diff에 그대로 들어 있다.
+            # 겹치지 않는 앞쪽 변경은 더 본 것이라 위험도를 낮추지 않는다.
+            before = changed_between(root, seen_from, start, [])
+            during = changed_between(root, start, head, [])
+            if before is None or during is None:
+                return (f"그 커밋의 리뷰 결과({seen_from[:7]}..{head[:7]})가 합치려는 범위({start[:7]}..{head[:7]})의 "
+                        f"변경을 그대로 봤는지 확인하지 못했다(git diff 실패). {kept}을 확인하고 사람이 정한다")
+            overlap = [path for path in during if path in set(before)]
+            if overlap:
+                return (f"그 커밋의 리뷰 결과는 합치려는 범위보다 앞({seen_from[:7]})에서부터 본 것인데, 그 사이에 바뀐 파일을 "
+                        f"이 phase가 다시 고쳤다({', '.join(overlap)}). 리뷰어가 본 diff에서 그 파일의 변경은 이 phase의 "
+                        f"변경과 다르다(되돌린 변경은 보이지 않는다). 합치려는 범위({start[:7]}..{head[:7]})를 다시 "
+                        f"리뷰하거나 {kept}을 확인하고 사람이 정한다")
     # 고정 AC는 오케스트레이터가 먼저 써 두고 worker는 고치지 못하는 인수 테스트다. 이 phase의 커밋이 그것을 바꿨다면
     # (리뷰 수정 세션이 건너뛰기를 넣었다, 사람이 도중에 고쳤다) 통과한 AC는 처음 정한 그 AC가 아니다. 리뷰어는 읽기만
     # 하므로 놓칠 수 있고, 받아들일 변경인지는 여기서 가릴 수 없다. 누가 바꿨든 합치지 않고 사람에게 넘긴다.
