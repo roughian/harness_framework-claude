@@ -1088,14 +1088,6 @@ class StepExecutor:
         cost = index.get(self.REVIEW_COST_KEY, 0) if is_resumed else 0
         if is_resumed:
             self._check_fixed_ac_on_rerun()
-            # 재실행은 막힌 사이의 변경(사람이 고친 것, 실행기의 기록 파일, AC 실행이 남긴 파일)을 step·수정 세션의 변경처럼
-            # 다룬다. 고정 AC를 돌린 뒤 모두 커밋하고 리뷰한다. 커밋하지 않고 리뷰하면 커밋되지 않은 변경을 본 리뷰가 되어
-            # 통과가 남지 않고, 리뷰만 커밋을 보게 하면 AC는 폴더에서 통과했는데 통과는 그 변경이 빠진 커밋이 받는다.
-            self._run_git("add", "-A")
-            if self._run_git("diff", "--cached", "--quiet").returncode != 0:
-                msg = f"chore({self._phase_name}): keep changes made while blocked"
-                if self._run_git("commit", "-m", msg).returncode == 0:
-                    print(f"  ✓ {msg}")
         result, spent = self._run_review(out, previous=previous)
         cost = self._save_review_cost(cost + spent)
         while result and result["blocking"] and rounds < self.MAX_REVIEW_FIX_ROUNDS:
