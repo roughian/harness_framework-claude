@@ -1103,11 +1103,13 @@ class StepExecutor:
         is_resumed = previous is not None or "blocked_reason" in index or bool(self._unfinished_fix_session())
         cost = index.get(self.REVIEW_COST_KEY, 0) if is_resumed else 0
         if is_resumed:
-            self._check_fixed_ac_on_rerun()
             # 이전 코드가 막은 phase는 기록 파일을 고친 채 남아 있다. 그것은 커밋하고, 그 밖의 변경이 남으면 리뷰하지 않는다:
             # 커밋되지 않은 변경을 본 리뷰는 통과로 남지 않아, 돌고 나서야 그것을 알게 된다.
+            # 남은 변경은 고정 AC를 돌리기 전에 적어 둔다. AC 실행이 남긴 파일까지 세면 다시 실행할 때마다 여기서 막힌다.
             self._commit_records()
             dirty = [entry[3:] for entry in self._run_git("status", "--porcelain").stdout.splitlines()]
+            # 고정 AC 경로의 변경은 이 확인이 먼저, 자기 사유로 막는다.
+            self._check_fixed_ac_on_rerun()
             if dirty:
                 shown = ", ".join(dirty[:5]) + (" 외" if len(dirty) > 5 else "")
                 self._block_phase(f"review: 다시 실행했지만 커밋되지 않은 변경이 있다({shown}). 커밋한 뒤 다시 실행한다. "

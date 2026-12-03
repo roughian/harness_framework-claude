@@ -955,6 +955,19 @@ class TestKeepPhaseRecords:
         assert seen == [[]]
         assert ac_repo("log", "-1", "--format=%s") == "chore(mvp): keep phase records"
 
+    def test_files_the_ac_run_leaves_behind_do_not_block_the_resumed_review(self, executor, ac_repo, tmp_project):
+        # 재실행은 리뷰 전에 고정 AC를 다시 돌린다. 그 실행이 남긴 파일까지 사람의 변경으로 보고 막으면,
+        # 다시 실행할 때마다 같은 자리에서 막힌다.
+        (executor._phase_dir / "review.json").write_text(json.dumps(_merged(blocking=1)))
+
+        def ac_run_leaves_a_file():
+            (tmp_project / "coverage.out").write_text("left by the AC run\n")
+
+        with patch.object(executor, "_check_fixed_ac_on_rerun", side_effect=ac_run_leaves_a_file), \
+                patch.object(ex.review, "run_review", return_value=_merged()) as run_review:
+            executor._review_phase()
+        assert run_review.called
+
 
 class TestHeaderModelSelection:
     def _config(self, executor, selected_at, worker_model=""):
