@@ -24,8 +24,7 @@ import execute as ex
 
 @pytest.fixture(autouse=True)
 def _isolated_review_cache(tmp_path, monkeypatch):
-    """리뷰 통과 기록은 임시 폴더에 쓴다."""
-    monkeypatch.setattr(ex.review, "PASSED_FILE", tmp_path / "passed")
+    """리뷰 결과는 임시 폴더에 쓴다."""
     monkeypatch.setattr(ex.review, "RESULTS_DIR", tmp_path / "results")
 
 
@@ -607,6 +606,9 @@ def _merged(blocking=0, level="low", score=10):
     }
 
 
+HEAD_SHA = "a" * 40
+
+
 @pytest.fixture
 def git_log(executor):
     """_run_git 호출을 기록하고, 스테이징된 변경이 있는 것처럼 응답한다."""
@@ -621,7 +623,7 @@ def git_log(executor):
         is_commit_query = args[0] in ("rev-parse", "merge-base")
         if args[0] == "show":   # 기준 커밋의 index.json: AC를 적은 step이 없는 phase
             return MagicMock(returncode=0, stdout=json.dumps({"steps": []}), stderr="")
-        return MagicMock(returncode=0, stdout="abc1234\n" if is_commit_query else "", stderr="")
+        return MagicMock(returncode=0, stdout=f"{HEAD_SHA}\n" if is_commit_query else "", stderr="")
 
     executor._run_git = fake_git
     return calls
@@ -761,7 +763,7 @@ class TestProgress:
         text = (tmp_project / "docs" / "PROGRESS.md").read_text()
         assert "mvp — completed" in text
         assert "- step 0 setup: 프로젝트 초기화 완료" in text
-        assert "main..abc1234" in text
+        assert f"main..{HEAD_SHA[:7]}" in text
 
     def test_includes_review_risk(self, executor, git_log, tmp_project):
         index = json.loads(executor._index_file.read_text())
@@ -861,9 +863,9 @@ class TestVerifyReview:
 
     def test_finalize_records_head_as_passed(self, executor, git_log):
         executor._finalize(_merged())
-        assert ex.review.is_passed("abc1234", "abc1234")
+        assert ex.review.is_passed(HEAD_SHA, HEAD_SHA)
         # PR 단계가 다시 리뷰하지 않도록 최종 커밋에 결과를 남긴다.
-        assert ex.review.load_result("abc1234")["blocking"] == 0
+        assert ex.review.load_result(HEAD_SHA)["blocking"] == 0
 
     @pytest.mark.parametrize("mark", [{"committed_only": False}, None])
     def test_finalize_records_no_pass_for_a_review_chain_that_began_on_uncommitted_changes(self, executor, git_log,
@@ -873,7 +875,7 @@ class TestVerifyReview:
         result = _merged()
         del result["committed_only"]
         executor._finalize({**result, **(mark or {})})
-        assert not ex.review.PASSED_FILE.exists() and ex.review.load_result("abc1234") is None
+        assert ex.review.load_result(HEAD_SHA) is None
         out = capsys.readouterr().out
         assert "커밋되지 않은 변경" in out
         # review.json은 이미 커밋돼 있다. 지우라고 하면 그 삭제가 다시 '커밋되지 않은 변경'이 된다.
@@ -885,17 +887,73 @@ class TestVerifyReview:
         fake = executor._run_git
         executor._run_git = lambda *args: (MagicMock(returncode=1, stdout="", stderr="")
                                            if args[:2] == ("merge-base", "--is-ancestor") else fake(*args))
+        executor._auto_push = True
         executor._finalize(_merged())
-        assert not ex.review.PASSED_FILE.exists() and ex.review.load_result("abc1234") is None
+        assert ex.review.load_result(HEAD_SHA) is None
+        # 통과를 남기지 않은 길은 push도 하지 않는다(execute.py의 push는 pre-push 리뷰를 건너뛴다).
+        assert not any(c[0] == "push" for c in git_log)
 
     def test_finalize_records_the_pass_from_the_commit_the_review_was_based_on(self, executor, git_log):
         # 통과로 남기는 범위는 리뷰가 기준으로 삼은 그 커밋에서 구한다. 브랜치 이름으로 다시 구하면, 리뷰 뒤에 그 브랜치가
         # 움직였을 때 리뷰가 보지 않은 범위가 통과로 남을 수 있다. 그 커밋을 남기지 않은 옛 결과는 이름으로 구한다.
         executor._finalize(_merged())
-        assert ("merge-base", "b" * 40, "abc1234") in git_log and ("merge-base", "main", "abc1234") not in git_log
+        assert ("merge-base", "b" * 40, HEAD_SHA) in git_log and ("merge-base", "main", HEAD_SHA) not in git_log
         git_log.clear()
         executor._finalize({key: value for key, value in _merged().items() if key != "base_commit"})
-        assert ("merge-base", "main", "abc1234") in git_log
+        assert ("merge-base", "main", HEAD_SHA) in git_log
+
+
+class TestKeepPhaseRecords:
+    """막힌 phase가 index.json 등을 고친 채로 두면 다시 실행할 때 검증 리뷰가 '커밋되지 않은 변경'을 보게 되고,
+    그 리뷰의 통과는 남지 않아 전체 리뷰를 한 번 더 돌아야 한다. 그래서 executor 자신의 기록 파일만 커밋한다."""
+
+    @staticmethod
+    def _status(ac_repo):
+        return ac_repo("status", "--porcelain", "--untracked-files=all").splitlines()
+
+    def test_block_phase_commits_exactly_its_record_files(self, executor, ac_repo, tmp_project):
+        (executor._phase_dir / "review.json").write_text(json.dumps(_merged(blocking=1)))
+        (tmp_project / "stray.txt").write_text("a person's work\n")
+        with pytest.raises(SystemExit) as exc:
+            executor._block_phase("review: P0/P1 1건 남음")
+        assert exc.value.code == 2
+        assert ac_repo("log", "-1", "--format=%s") == "chore(mvp): keep phase records"
+        assert sorted(ac_repo("show", "--name-only", "--format=", "HEAD").splitlines()) == [
+            "phases/0-mvp/index.json", "phases/0-mvp/review.json", "phases/index.json"]
+        assert self._status(ac_repo) == ["?? stray.txt"]
+
+    def test_commit_records_makes_no_commit_when_the_records_are_unchanged(self, executor, ac_repo):
+        before = ac_repo("rev-parse", "HEAD")
+        executor._commit_records()
+        assert ac_repo("rev-parse", "HEAD") == before
+
+    def test_resumed_review_with_other_uncommitted_changes_blocks_before_any_review(self, executor, ac_repo, tmp_project):
+        (executor._phase_dir / "review.json").write_text(json.dumps(_merged(blocking=1)))
+        for name in "abcdefg":
+            (tmp_project / f"{name}.txt").write_text("a person's work\n")
+        with patch.object(ex.review, "run_review") as run_review, pytest.raises(SystemExit) as exc:
+            executor._review_phase()
+        assert exc.value.code == 2 and not run_review.called
+        reason = _blocked_reason(executor)
+        assert "커밋되지 않은 변경" in reason and "a.txt" in reason and "f.txt" not in reason
+        assert "통과로 남지 않는다" in reason
+
+    def test_resumed_review_first_commits_leftover_record_files_then_reviews(self, executor, ac_repo):
+        # 이전 코드가 막은 phase는 기록 파일을 고친 채 남아 있다. 그것만 커밋하고 리뷰를 돈다.
+        index = json.loads(executor._index_file.read_text())
+        index["blocked_reason"] = "review: P0/P1 1건 남음"
+        executor._index_file.write_text(json.dumps(index))
+        (executor._phase_dir / "review.json").write_text(json.dumps(_merged(blocking=1)))
+        seen = []
+
+        def run_review(*args, **kwargs):
+            seen.append(self._status(ac_repo))
+            return _merged()
+
+        with patch.object(ex.review, "run_review", side_effect=run_review):
+            executor._review_phase()
+        assert seen == [[]]
+        assert ac_repo("log", "-1", "--format=%s") == "chore(mvp): keep phase records"
 
 
 class TestHeaderModelSelection:
@@ -1731,12 +1789,13 @@ class TestFixedAcAfterReviewFix:
         assert exc.value.code == 2
         reason = _blocked_reason(executor)
         assert "고정 AC 실패" in reason and "step 2 ui" in reason and AC_SCRIPT in reason and "되돌렸다" in reason
-        # 수정은 커밋돼 있고 AC는 그대로다. 작업 폴더에 남은 것은 막힘을 적은 phases/의 기록뿐이다.
+        # 수정은 커밋돼 있고 AC는 그대로다. 막힘을 적은 phases/의 기록도 커밋돼 작업 폴더는 깨끗하다.
         assert (tmp_project / AC_SCRIPT).read_text() == "grep -q old src.txt\n"
-        assert ac_repo("show", "--name-only", "--format=", "HEAD~1").splitlines() == ["src.txt"]
-        assert ac_repo("log", "-2", "--format=%s").splitlines() == ["docs(progress): mvp blocked",
+        assert ac_repo("show", "--name-only", "--format=", "HEAD~2").splitlines() == ["src.txt"]
+        assert ac_repo("log", "-3", "--format=%s").splitlines() == ["chore(mvp): keep phase records",
+                                                                    "docs(progress): mvp blocked",
                                                                     "fix(mvp): address review findings"]
-        assert all(line.split()[-1].startswith("phases/") for line in ac_repo("status", "--porcelain").splitlines())
+        assert ac_repo("status", "--porcelain") == ""
 
     def test_fix_that_breaks_a_fixed_ac_blocks_the_phase(self, executor, ac_repo, tmp_project):
         # AC 파일은 건드리지 않았지만 수정이 AC를 깨뜨렸다. 리뷰어는 읽기 전용이라 이것을 돌려 보지 못한다.
@@ -1864,7 +1923,7 @@ class TestFixedAcAfterReviewFix:
         with pytest.raises(SystemExit) as exc:
             executor._fix_review_findings(_merged(blocking=1))
         assert exc.value.code == 2 and "tests/ac/extra.sh" in _blocked_reason(executor)
-        assert ac_repo("show", "--name-only", "--format=", "HEAD~1").splitlines() == ["src.txt"]
+        assert ac_repo("show", "--name-only", "--format=", "HEAD~2").splitlines() == ["src.txt"]
         assert (tmp_project / "tests/ac/extra.sh").read_text() == "exit 0\n"
         assert "tests/ac/extra.sh" not in ac_repo("ls-files")
 

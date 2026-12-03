@@ -6,7 +6,6 @@ import shlex
 import signal
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -65,7 +64,8 @@ REAL_REVIEW_LESSONS = rv.review_lessons  # autouse가 막아 두므로 TestRevie
 REAL_BASE_RUBRIC = rv.base_rubric  # autouse가 막아 두므로 TestBaseRubric이 원본을 쓴다
 REAL_RESOLVE_COMMIT = rv.resolve_commit  # autouse가 고정값으로 바꿔 두므로 실제 저장소로 보는 테스트가 원본을 쓴다
 REAL_MERGE_BASE, REAL_COMMIT_SUBJECTS, REAL_CHANGED_LINES = rv.merge_base, rv.commit_subjects, rv.changed_lines
-REAL_PASSED_FILE, REAL_RESULTS_DIR = rv.PASSED_FILE, rv.RESULTS_DIR  # autouse가 임시 폴더로 바꾸기 전의 실제 위치
+REAL_RESULTS_DIR = rv.RESULTS_DIR  # autouse가 임시 폴더로 바꾸기 전의 실제 위치
+REAL_IS_ANCESTOR = rv.is_ancestor  # autouse가 같은 커밋끼리만 조상으로 바꿔 두므로 실제 저장소로 보는 테스트가 원본을 쓴다
 
 
 def _finding(file="src/a.ts", start=10, end=12, priority=1, pre_existing=False, title="bug",
@@ -96,7 +96,6 @@ def _isolated(tmp_path, monkeypatch):
     """상태·캐시 파일은 임시 폴더로, git 조회는 고정값으로."""
     monkeypatch.setattr(rv, "REVIEW_DIR", tmp_path / "review-dir")
     monkeypatch.setattr(rv, "STATUS_FILE", tmp_path / "review-dir" / "status.json")
-    monkeypatch.setattr(rv, "PASSED_FILE", tmp_path / "review-dir" / "passed")
     monkeypatch.setattr(rv, "RESULTS_DIR", tmp_path / "review-dir" / "results")
     monkeypatch.setattr(rv, "resolve_commit", lambda ref: HEAD_SHA)
     monkeypatch.setattr(rv, "is_worktree_clean", lambda: True)
@@ -1143,7 +1142,7 @@ class TestReviewBase:
         REVIEW.md는 어느 커밋에서 읽었는지를 본문으로 돌려준다."""
         monkeypatch.setattr(rv, "resolve_commit", lambda ref: self.COMMITS.get(ref, ref))
         monkeypatch.setattr(rv, "base_rubric", lambda base: f"# REVIEW read at {base}\n")
-        monkeypatch.setattr(rv, "merge_base", lambda a, b: f"fork-point-of-{a}")
+        monkeypatch.setattr(rv, "merge_base", lambda a, b: a)  # 갈라진 곳 대역: 기준 커밋 자신(40자 SHA)
         seen = {}
 
         def fake_run(reviewers, prompt, timeout, work_dir):
@@ -1237,8 +1236,8 @@ class TestReviewBase:
         # (이전 리뷰가 커밋만 본 것일 때의 이야기다. 그렇지 않은 사슬의 통과는 아예 기록하지 않는다.)
         result, _ = run("main", self._blocked(base="feat-base", base_commit=self.FEAT_BASE, committed_only=True))
         assert result["blocking"] == 0
-        assert rv.is_passed(f"fork-point-of-{self.FEAT_BASE}", HEAD_SHA)
-        assert not rv.is_passed(f"fork-point-of-{self.MAIN}", HEAD_SHA)
+        assert rv.is_passed(self.FEAT_BASE, HEAD_SHA)
+        assert not rv.is_passed(self.MAIN, HEAD_SHA)
 
     def test_older_result_whose_base_is_a_commit_is_continued_by_that_commit(self, run):
         # base_commit을 남기기 전의 결과라도 base가 커밋 SHA면(pre-push 게이트는 처음부터 SHA를 넘겼다) 기준이 움직이지 않는다.
@@ -1381,17 +1380,18 @@ class TestStatusAndCache:
         monkeypatch.setattr(rv, "is_ancestor", lambda ancestor, descendant: (ancestor, descendant) == (base, HEAD_SHA))
         assert self._review(tmp_path, [], head=None)["blocking"] == 0
         assert rv.load_result(HEAD_SHA)["range_start"] == base
-        assert [line.split()[:2] for line in rv.PASSED_FILE.read_text().splitlines()] == [[base, HEAD_SHA]]
+        assert rv.is_passed(base, HEAD_SHA)
 
     def test_blocked_work_tree_review_takes_the_pass_back_whatever_its_base(self, tmp_path, monkeypatch):
         # 통과했던 커밋을, 조상이 아닌 기준으로 다시 리뷰했더니 차단 지적이 나왔다. 어느 범위를 봤는지는 말할 수 없어도
         # 그 커밋에서 고칠 것이 나온 것은 사실이다. 예전 통과를 그대로 두면 자동 merge와 pre-push가 그 커밋을 계속 승인한다.
-        rv.keep_result({"blocking": 0, "risk": {"level": "low", "score": 3}}, "b" * 40, HEAD_SHA)
+        rv.keep_result({"blocking": 0, "committed_only": True, "risk": {"level": "low", "score": 3}}, "b" * 40, HEAD_SHA)
+        assert rv.is_passed("b" * 40, HEAD_SHA)
         monkeypatch.setattr(rv, "resolve_commit", lambda ref: "c" * 40 if ref == "main" else HEAD_SHA)
         monkeypatch.setattr(rv, "is_ancestor", lambda ancestor, descendant: False)
         assert self._review(tmp_path, [_finding(priority=1)], head=None)["blocking"] == 1
         assert rv.load_result(HEAD_SHA)["blocking"] == 1 and "range_start" not in rv.load_result(HEAD_SHA)
-        assert not rv.PASSED_FILE.read_text().strip()
+        assert not rv.is_passed("b" * 40, HEAD_SHA)
 
     def test_work_tree_review_against_a_base_that_is_no_ancestor_is_not_kept(self, tmp_path, monkeypatch):
         # 기준이 HEAD의 조상이 아니면 리뷰어는 기준의 '내용'과 견준 차이를 본다. 같은 변경이 양쪽에 있으면 빈 diff다.
@@ -1399,11 +1399,10 @@ class TestStatusAndCache:
         monkeypatch.setattr(rv, "resolve_commit", lambda ref: "c" * 40 if ref == "main" else HEAD_SHA)
         monkeypatch.setattr(rv, "is_ancestor", lambda ancestor, descendant: False)
         assert self._review(tmp_path, [], head=None)["blocking"] == 0
-        assert rv.load_result(HEAD_SHA) is None and not rv.PASSED_FILE.exists()
+        assert rv.load_result(HEAD_SHA) is None
 
     def test_blocked_review_takes_back_the_pass_the_commit_had(self, tmp_path):
-        # 통과했던 커밋을 다시 리뷰했더니 차단으로 끝났다. 보관된 결과는 차단으로 바뀌는데 통과 기록이 남으면,
-        # 통과 기록만 보는 쪽(자동 merge, pre-push)은 그 커밋을 통과로 믿는다.
+        # 통과했던 커밋을 다시 리뷰했더니 차단으로 끝났다. 통과는 그 커밋의 보관된 결과 하나가 말하므로 통과를 잃는다.
         self._review(tmp_path, [])
         assert rv.is_passed("b" * 40, HEAD_SHA)
         self._review(tmp_path, [_finding(priority=0)])
@@ -1416,15 +1415,15 @@ class TestStatusAndCache:
         assert rv.is_passed("b" * 40, HEAD_SHA)
 
     def test_blocked_review_of_uncommitted_changes_leaves_the_commits_pass(self, tmp_path, monkeypatch):
-        # 커밋되지 않은 변경이 섞인 리뷰는 그 커밋의 결과가 아니다. 그 커밋의 통과 기록도 건드리지 않는다.
-        rv.record_passed("b" * 40, HEAD_SHA)
+        # 커밋되지 않은 변경이 섞인 리뷰는 그 커밋의 결과가 아니다. 그 커밋의 보관된 결과도 건드리지 않는다.
+        rv.keep_result({"blocking": 0, "committed_only": True}, "b" * 40, HEAD_SHA)
         monkeypatch.setattr(rv, "is_worktree_clean", lambda: False)
         assert self._review(tmp_path, [_finding(priority=0)], head=None)["blocking"] == 1
         assert rv.is_passed("b" * 40, HEAD_SHA)
 
     def test_blocked_review_stays_a_blocked_result_when_the_range_start_is_unknown(self, tmp_path, monkeypatch):
-        # 범위의 시작을 구하지 못해도(이력이 이어지지 않는 base) 차단 결과는 차단 결과로 돌려주고, 그 커밋의 통과 기록은 지운다.
-        rv.record_passed("b" * 40, HEAD_SHA)
+        # 범위의 시작을 구하지 못해도(이력이 이어지지 않는 base) 차단 결과는 차단 결과로 돌려주고, 그 커밋의 통과를 잃는다.
+        rv.keep_result({"blocking": 0, "committed_only": True}, "b" * 40, HEAD_SHA)
 
         def no_merge_base(a, b):
             raise rv.ReviewError("git merge-base 실패")
@@ -1433,104 +1432,24 @@ class TestStatusAndCache:
         assert self._review(tmp_path, [_finding(priority=0)])["blocking"] == 1
         assert not rv.is_passed("b" * 40, HEAD_SHA)
 
-    def test_pass_recorded_by_another_review_meanwhile_is_not_lost(self, monkeypatch):
-        # 병렬 phase의 리뷰들이 이 파일을 함께 쓴다. 줄을 지우려면 파일을 다시 써야 하는데, 읽은 뒤 다시 쓰기 전에
-        # 다른 리뷰가 덧붙인 통과 기록이 사라지면 통과한 phase가 통과하지 않은 것이 된다.
-        other = "e" * 40
-        rv.record_passed("b" * 40, HEAD_SHA)
-        recording = threading.Thread(target=rv.record_passed, args=("b" * 40, other))
-        replace = os.replace
-
-        def replace_while_another_review_records(src, dst):
-            if Path(dst) == rv.PASSED_FILE:
-                recording.start()
-                recording.join(timeout=0.5)  # 함께 쓰는 것을 막지 않으면 여기서 덧붙이고, 아래 바꿔치기가 그 줄을 지운다
-            replace(src, dst)
-
-        monkeypatch.setattr(rv.os, "replace", replace_while_another_review_records)
-        rv.keep_result({"blocking": 1}, "b" * 40, HEAD_SHA)
-        recording.join()
-        assert rv.is_passed("b" * 40, other) and not rv.is_passed("b" * 40, HEAD_SHA)
-
-    def test_passing_review_whose_range_start_is_unknown_is_kept_but_records_no_pass(self, tmp_path, monkeypatch):
-        # 어디서부터 봤는지 모르는 통과를 기록으로 남기면 보지 않은 범위까지 통과가 된다. 결과는 돌려주고 보관한다.
+    def test_passing_review_whose_range_start_is_unknown_is_kept_but_is_no_pass(self, tmp_path, monkeypatch):
+        # 어디서부터 봤는지 모르는 결과로 통과를 말하면 보지 않은 범위까지 통과가 된다. 결과는 돌려주고 보관하되 통과로 읽지 않는다.
         def no_merge_base(a, b):
             raise rv.ReviewError("git merge-base 실패")
 
         monkeypatch.setattr(rv, "merge_base", no_merge_base)
         assert self._review(tmp_path, [])["blocking"] == 0
-        assert rv.load_result(HEAD_SHA)["blocking"] == 0
-        assert not rv.PASSED_FILE.exists() or HEAD_SHA not in rv.PASSED_FILE.read_text()
-
-    def test_result_kept_for_a_commit_and_its_pass_record_come_from_the_same_review(self, tmp_path, monkeypatch):
-        """같은 커밋의 두 리뷰가 엇갈려 끝난다: 차단 리뷰가 결과를 보관한 직후, 통과 기록을 지우기 전에 다른 리뷰가 통과로 끝난다.
-        보관과 기록 갱신이 따로면 보관본은 뒤 리뷰의 통과인데 통과 기록은 앞 리뷰가 지운 채로 남는다(그 반대 순서면 차단
-        결과에 통과 기록이 남는다). 마지막에 끝난 리뷰의 결과와 통과 기록이 같은 말을 해야 한다."""
-        rv.record_passed("b" * 40, HEAD_SHA)  # 이 커밋은 전에 통과한 적이 있다
-        outcomes = {"first": _result([_finding(priority=0)]), "second": _result()}
-        for name in outcomes:
-            (tmp_path / name).mkdir()
-
-        def run_local(commands, timeout_sec):
-            for reviewer, command in commands.items():
-                name = next(n for n in outcomes if str(tmp_path / n) in command)
-                (tmp_path / name / f"review-{reviewer}.raw.json").write_text(json.dumps(outcomes[name]))
-            return {}
-
-        def review(name):
-            rv.run_review("main", tmp_path / name / "r.json", config=self.CONFIG, work_dir=tmp_path / name, only=["codex"],
-                          head=HEAD_SHA)
-
-        monkeypatch.setattr(rv, "run_local", run_local)
-        archive, passing = rv.archive_result, threading.Thread(target=review, args=("second",))
-
-        def archive_then_let_the_other_review_finish(result, head):
-            archive(result, head)
-            if result["blocking"]:
-                passing.start()
-                passing.join(timeout=0.5)  # 한 잠금 안이면 뒤 리뷰는 기다리다가 앞 리뷰가 다 끝난 뒤에 이어 간다
-
-        monkeypatch.setattr(rv, "archive_result", archive_then_let_the_other_review_finish)
-        review("first")
-        passing.join()
-        assert rv.is_passed("b" * 40, HEAD_SHA) == (rv.load_result(HEAD_SHA)["blocking"] == 0)
+        assert rv.load_result(HEAD_SHA)["blocking"] == 0 and "range_start" not in rv.load_result(HEAD_SHA)
+        assert not rv.is_passed("b" * 40, HEAD_SHA)
 
     def test_keeping_a_blocked_result_takes_back_the_pass_of_that_commit_only(self):
         other = "e" * 40
-        rv.record_passed("b" * 40, HEAD_SHA)
-        rv.record_passed("b" * 40, other)
+        passing = {"blocking": 0, "committed_only": True}
+        rv.keep_result(passing, "b" * 40, HEAD_SHA)
+        rv.keep_result(passing, "b" * 40, other)
         rv.keep_result({"blocking": 2}, "b" * 40, HEAD_SHA)
         assert rv.load_result(HEAD_SHA) == {"blocking": 2, "range_start": "b" * 40}
         assert not rv.is_passed("b" * 40, HEAD_SHA) and rv.is_passed("b" * 40, other)
-
-    def test_pass_record_and_kept_result_never_disagree_towards_passing(self, monkeypatch):
-        # 통과 기록을 읽는 쪽(pre-push)은 잠그지 않는다. 도중의 상태를 봐도 '결과는 차단인데 통과 기록이 있는' 순간이 없게,
-        # 차단 결과는 기록부터 지운 뒤에 보관하고 통과 결과는 보관한 뒤에 기록한다.
-        rv.record_passed("b" * 40, HEAD_SHA)
-        archive, add, seen = rv.archive_result, rv._add_record, []
-
-        def archive_and_look(result, head):
-            seen.append(("기록", rv.is_passed("b" * 40, head)))
-            archive(result, head)
-
-        def add_and_look(base, head, patch_id):
-            seen.append(("결과", rv.load_result(head)["blocking"]))
-            add(base, head, patch_id)
-
-        monkeypatch.setattr(rv, "archive_result", archive_and_look)
-        monkeypatch.setattr(rv, "_add_record", add_and_look)
-        rv.keep_result({"blocking": 1}, "b" * 40, HEAD_SHA)
-        rv.keep_result({"blocking": 0}, "b" * 40, HEAD_SHA)
-        # 차단 결과를 보관하는 순간에는 통과 기록이 이미 없고, 통과를 기록하는 순간에는 통과 결과가 이미 보관돼 있다.
-        assert seen == [("기록", False), ("기록", False), ("결과", 0)]
-
-    def test_recording_a_pass_does_not_lean_on_a_record_read_before_the_lock(self, monkeypatch):
-        # 잠그기 전에 "이미 통과로 남아 있다"고 읽고 건너뛰면, 그 사이에 다른 리뷰가 그 기록을 지웠을 때 통과가 사라진다.
-        # 덧붙일지는 잠근 뒤에 파일에 있는 줄을 보고 정한다.
-        monkeypatch.setattr(rv, "is_passed", lambda base, head: True)  # 잠그기 전에는 남아 있던 기록(지금은 지워졌다)
-        rv.record_passed("b" * 40, HEAD_SHA)
-        rv.record_passed("b" * 40, HEAD_SHA)
-        assert [line.split()[:2] for line in rv.PASSED_FILE.read_text().splitlines()] == [["b" * 40, HEAD_SHA]]
 
     @pytest.mark.parametrize("mark", [{}, {"committed_only": False}])
     def test_pass_record_of_a_review_that_does_not_say_it_saw_commits_only_is_not_used(self, mark):
@@ -1544,25 +1463,20 @@ class TestStatusAndCache:
     def test_keeping_a_passing_result_records_the_range_it_was_given(self):
         passing = {"blocking": 0, "committed_only": True}
         rv.keep_result(passing, "b" * 40, HEAD_SHA)
-        rv.keep_result(passing, "b" * 40, HEAD_SHA)  # 같은 범위를 다시 남겨도 줄이 늘지 않는다
         # 어디서부터 본 결과인지가 함께 남는다. 읽는 쪽이 기준 커밋에서 다시 셈하지 않아도 된다.
         assert rv.load_result(HEAD_SHA) == {**passing, "range_start": "b" * 40}
         assert rv.is_passed("b" * 40, HEAD_SHA)
-        assert [line.split()[:2] for line in rv.PASSED_FILE.read_text().splitlines()] == [["b" * 40, HEAD_SHA]]
 
     @pytest.mark.parametrize("result,range_start", [
-        ({"blocking": 0}, ""),          # 범위의 시작을 모른다
-        ({"risk": {"score": 3}}, "b" * 40),  # 차단 건수가 없는 결과는 통과라고 말하지 않는다
+        ({"blocking": 0, "committed_only": True}, ""),          # 범위의 시작을 모른다
+        ({"risk": {"score": 3}, "committed_only": True}, "b" * 40),  # 차단 건수가 없는 결과는 통과라고 말하지 않는다
     ])
     def test_result_that_cannot_vouch_for_a_range_is_kept_without_a_pass(self, result, range_start):
-        rv.record_passed("b" * 40, HEAD_SHA)
+        # 새 결과는 그 커밋의 앞선 결과를 대신한다: 앞선 통과는 이 결과가 말하지 못하는 범위의 것이 아니게 된다.
+        rv.keep_result({"blocking": 0, "committed_only": True}, "b" * 40, HEAD_SHA)
         rv.keep_result(result, range_start, HEAD_SHA)
         assert rv.load_result(HEAD_SHA) == {**result, **({"range_start": range_start} if range_start else {})}
-        if "blocking" in result:
-            # 통과지만 어디서부터인지 모른다. 새 통과를 남기지 않을 뿐, 전에 남은 그 커밋의 통과는 그대로다.
-            assert rv.PASSED_FILE.read_text().count(HEAD_SHA) == 1
-        else:
-            assert not rv.is_passed("b" * 40, HEAD_SHA)
+        assert not rv.is_passed("b" * 40, HEAD_SHA)
 
     def test_dirty_worktree_is_not_cached(self, tmp_path, monkeypatch):
         monkeypatch.setattr(rv, "is_worktree_clean", lambda: False)
@@ -1590,7 +1504,7 @@ class TestStatusAndCache:
         with patch.object(rv, "run_local", side_effect=runner):
             merged = rv.run_review("main", tmp_path / "r.json", config=self.CONFIG, work_dir=work, only=["codex"])
         assert merged["blocking"] == 0
-        assert rv.load_result(HEAD_SHA) is None and not rv.PASSED_FILE.exists()
+        assert rv.load_result(HEAD_SHA) is None
 
     def test_work_tree_review_is_not_kept_when_the_commit_under_it_changed_meanwhile(self, tmp_path, monkeypatch):
         # 리뷰가 도는 동안 커밋이 더 붙었다(끝에는 깨끗하다). 리뷰어는 새 커밋까지 든 작업 트리를 봤을 수 있어,
@@ -1600,7 +1514,6 @@ class TestStatusAndCache:
         monkeypatch.setattr(rv, "is_ancestor", lambda ancestor, descendant: True)   # 기준은 조상이다. 막는 것은 HEAD가 바뀐 것이다
         assert self._review(tmp_path, [], head=None)["head"] == HEAD_SHA
         assert rv.load_result(HEAD_SHA) is None and rv.load_result(later) is None
-        assert not rv.PASSED_FILE.exists()
 
     def test_review_of_a_given_commit_says_it_saw_committed_content_only(self, tmp_path):
         self._review(tmp_path, [_finding(priority=0)])
@@ -1663,8 +1576,6 @@ class TestStatusAndCache:
                                   previous=previous)
         assert again["blocking"] == 1
         assert [call.args[1:] for call in keep.call_args_list] == [("", HEAD_SHA)]
-        # 범위는 모르지만 갈라진 곳은 안다. 그곳부터의 변경 내용을 막힌 것으로 남긴다.
-        assert keep.call_args.kwargs["diverged_from"]
 
     def test_verify_review_of_a_committed_first_review_saw_committed_content_only(self, tmp_path):
         self._review(tmp_path, [_finding(priority=0)])
@@ -1705,7 +1616,7 @@ class TestGit:
 
 
 class TestSharedDir:
-    """통과 기록과 커밋별 결과는 worktree들이 함께 쓴다. 작업 폴더의 .review/는 worktree마다 따로다."""
+    """커밋별 결과(통과 여부도 그 결과 하나로 정한다)는 worktree들이 함께 쓴다. 작업 폴더의 .review/는 worktree마다 따로다."""
 
     @staticmethod
     def _repo(tmp_path):
@@ -1724,134 +1635,151 @@ class TestSharedDir:
     def test_folder_that_is_not_a_repo_uses_its_own_review_dir(self, tmp_path):
         assert rv.shared_dir(tmp_path) == tmp_path / ".review"
 
-    def test_passed_records_and_results_are_kept_in_the_shared_place(self):
-        shared = rv.shared_dir(rv.ROOT)
-        assert (REAL_PASSED_FILE, REAL_RESULTS_DIR) == (shared / "passed", shared / "results")
+    def test_results_are_kept_in_the_shared_place(self):
+        assert REAL_RESULTS_DIR == rv.shared_dir(rv.ROOT) / "results"
 
     def test_pass_recorded_in_a_worktree_is_seen_from_the_main_folder(self, tmp_path, monkeypatch):
         # worktree에서 리뷰를 통과한 phase를 메인 폴더에서 push하면 다시 리뷰하지 않는다.
         root, worktree = self._repo(tmp_path)
         base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip()
         monkeypatch.setattr(rv, "ROOT", worktree)
-        monkeypatch.setattr(rv, "PASSED_FILE", rv.shared_dir(worktree) / "passed")
-        rv.record_passed(base, HEAD_SHA)
+        monkeypatch.setattr(rv, "RESULTS_DIR", rv.shared_dir(worktree) / "results")
+        rv.keep_result({"blocking": 0, "committed_only": True}, base, HEAD_SHA)
         monkeypatch.setattr(rv, "ROOT", root)
-        monkeypatch.setattr(rv, "PASSED_FILE", rv.shared_dir(root) / "passed")
+        monkeypatch.setattr(rv, "RESULTS_DIR", rv.shared_dir(root) / "results")
         assert rv.is_passed(base, HEAD_SHA)
 
 
-class TestPassedSurvivesRebase:
+def _passing(**extra):
+    return {"blocking": 0, "committed_only": True, **extra}
+
+
+class TestPassingReview:
+    """통과는 그 커밋의 보관된 결과 하나가 말한다. 다른 기록은 보지 않는다."""
+
+    BASE = "b" * 40
+
+    def test_result_that_saw_the_range_from_its_base_passes(self):
+        rv.keep_result(_passing(), self.BASE, HEAD_SHA)
+        assert rv.passing_review(self.BASE, HEAD_SHA) == {**_passing(), "range_start": self.BASE}
+        assert rv.is_passed(self.BASE, HEAD_SHA)
+
+    def test_result_that_saw_more_than_the_range_passes(self, monkeypatch):
+        # 리뷰가 시작한 커밋이 base의 조상이면 base..head를 다 본 것이다.
+        older = "a" * 40
+        monkeypatch.setattr(rv, "is_ancestor", lambda ancestor, descendant: (ancestor, descendant) == (older, self.BASE))
+        rv.keep_result(_passing(), older, HEAD_SHA)
+        assert rv.is_passed(self.BASE, HEAD_SHA)
+
+    def test_result_that_saw_less_than_the_range_does_not_pass(self, monkeypatch):
+        # 리뷰가 시작한 커밋이 base보다 뒤면 base..head 가운데 앞쪽을 보지 않았다.
+        newer = "c" * 40
+        monkeypatch.setattr(rv, "is_ancestor", lambda ancestor, descendant: False)
+        rv.keep_result(_passing(), newer, HEAD_SHA)
+        assert not rv.is_passed(self.BASE, HEAD_SHA)
+
+    def test_commit_without_a_kept_result_does_not_pass(self):
+        assert rv.passing_review(self.BASE, HEAD_SHA) is None and not rv.is_passed(self.BASE, HEAD_SHA)
+
+    @pytest.mark.parametrize("result", [
+        {"blocking": 0, "range_start": "b" * 40},                              # committed_only가 없다
+        {"blocking": 0, "committed_only": False, "range_start": "b" * 40},
+        {"committed_only": True, "range_start": "b" * 40},                     # 차단 건수가 없다
+        {"blocking": 1, "committed_only": True, "range_start": "b" * 40},
+        {"blocking": None, "committed_only": True, "range_start": "b" * 40},
+        {"blocking": 0, "committed_only": True},                               # 어디서부터 봤는지 모른다
+        {"blocking": 0, "committed_only": True, "range_start": ""},
+        {"blocking": 0, "committed_only": True, "range_start": "b" * 7},       # 줄인 SHA
+        {"blocking": 0, "committed_only": True, "range_start": "main"},
+        {"blocking": 0, "committed_only": True, "range_start": 5},
+    ])
+    def test_result_that_does_not_say_everything_does_not_pass(self, result):
+        rv.archive_result(result, HEAD_SHA)
+        assert not rv.is_passed(self.BASE, HEAD_SHA)
+
+    @pytest.mark.parametrize("text", ["{not json", "[]", "null", ""])
+    def test_unreadable_result_is_no_result(self, text):
+        rv.RESULTS_DIR.mkdir(parents=True)
+        (rv.RESULTS_DIR / f"{HEAD_SHA}.json").write_text(text)
+        assert rv.passing_review(self.BASE, HEAD_SHA) is None
+
+    def test_older_wide_result_is_not_trusted_again_after_a_narrower_review_of_the_same_commit(self):
+        # 보고된 결함: 역사 A -> M -> H. H를 A부터 리뷰해 통과한 뒤 M부터 다시 리뷰했다. 보관본은 하나라 뒤의 결과가
+        # 앞의 것을 대신한다. 예전에는 A..H의 통과 줄이 남아 A..H를 push해도 리뷰를 건너뛰었다.
+        a, m = "a" * 40, "e" * 40
+        rv.keep_result(_passing(), a, HEAD_SHA)
+        rv.keep_result(_passing(), m, HEAD_SHA)
+        assert not rv.is_passed(a, HEAD_SHA)
+        assert rv.is_passed(m, HEAD_SHA)
+
+    def test_blocked_result_takes_the_pass_away_and_a_later_passing_result_gives_it_back(self):
+        rv.keep_result(_passing(), self.BASE, HEAD_SHA)
+        rv.keep_result({"blocking": 1, "committed_only": True}, self.BASE, HEAD_SHA)
+        assert not rv.is_passed(self.BASE, HEAD_SHA)
+        rv.keep_result(_passing(), self.BASE, HEAD_SHA)
+        assert rv.is_passed(self.BASE, HEAD_SHA)
+
+    def test_keeping_a_result_removes_the_pass_files_the_older_code_left(self):
+        # 옛 코드로 도는 worktree가 이 파일을 계속 믿으므로 지운다. 파일이 없으면 그 worktree도 다시 리뷰할 뿐이다.
+        folder = rv.RESULTS_DIR.parent
+        folder.mkdir(parents=True)
+        for name in ("passed", "passed.blocked"):
+            (folder / name).write_text(f"{self.BASE} {HEAD_SHA}\n")
+        rv.keep_result(_passing(), self.BASE, HEAD_SHA)
+        assert not (folder / "passed").exists() and not (folder / "passed.blocked").exists()
+
+    def test_keeping_a_result_needs_no_legacy_files(self):
+        rv.keep_result(_passing(), self.BASE, HEAD_SHA)
+        assert rv.is_passed(self.BASE, HEAD_SHA)
+
+
+class TestPassAfterRewrite:
+    """실제 저장소에서: rebase·amend로 바뀐 커밋은 diff가 같아도 다시 리뷰한다."""
+
     @staticmethod
     def _repo(tmp_path, monkeypatch):
         def git(*args):
-            return subprocess.run(["git", *args], cwd=tmp_path, capture_output=True, text=True, check=True).stdout.strip()
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=tmp_path,
+                                  capture_output=True, text=True, check=True).stdout.strip()
         git("init", "-q")
-        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base")
+        git("commit", "-q", "--allow-empty", "-m", "base")
         monkeypatch.setattr(rv, "ROOT", tmp_path)
-        monkeypatch.setattr(rv, "PASSED_FILE", tmp_path / "passed")
+        monkeypatch.setattr(rv, "is_ancestor", REAL_IS_ANCESTOR)
         return git
 
     @staticmethod
     def _commit(git, tmp_path, name, text):
         (tmp_path / name).write_text(text)
         git("add", name)
-        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", name)
+        git("commit", "-q", "-m", name)
         return git("rev-parse", "HEAD")
 
-    def test_rebased_range_with_same_diff_is_still_passed(self, tmp_path, monkeypatch):
-        # rebase하면 커밋 해시가 모두 바뀐다. 변경 내용이 같으면 다시 리뷰하지 않는다.
+    def test_rebased_commit_with_the_same_diff_is_reviewed_again(self, tmp_path, monkeypatch):
         git = self._repo(tmp_path, monkeypatch)
         base = git("rev-parse", "HEAD")
         feature = self._commit(git, tmp_path, "f.py", "x = 1\n")
-        rv.record_passed(base, feature)
+        rv.keep_result(_passing(), base, feature)
         git("checkout", "-q", "-b", "other", base)
         new_base = self._commit(git, tmp_path, "unrelated.py", "y = 2\n")
         rebased = self._commit(git, tmp_path, "f.py", "x = 1\n")
-        assert rv.is_passed(new_base, rebased)
-
-    def test_taking_a_pass_back_also_drops_the_record_the_rebased_range_went_by(self, tmp_path, monkeypatch):
-        # rebase 뒤의 커밋은 옛 커밋의 기록과 변경 내용이 같아 통과로 본다. 그 커밋이 차단으로 끝났는데 옛 기록이 남으면
-        # 같은 diff라는 이유로 다시 통과가 된다.
-        git = self._repo(tmp_path, monkeypatch)
-        base = git("rev-parse", "HEAD")
-        rv.record_passed(base, self._commit(git, tmp_path, "f.py", "x = 1\n"))
-        git("checkout", "-q", "-b", "other", base)
-        new_base = self._commit(git, tmp_path, "unrelated.py", "y = 2\n")
-        rebased = self._commit(git, tmp_path, "f.py", "x = 1\n")
-        assert rv.is_passed(new_base, rebased)
-        rv.keep_result({"blocking": 1}, new_base, rebased)
         assert not rv.is_passed(new_base, rebased)
-
-    def test_blocked_result_of_a_commit_outweighs_the_pass_its_diff_had_in_another_worktree(self, tmp_path, monkeypatch):
-        # 다른 worktree에서 rebase 전 커밋이 같은 diff로 통과했다. 이 커밋을 조상이 아닌 기준으로 리뷰해 차단으로 끝나면
-        # 범위를 몰라 keep_result는 빈 시작을 받고, 그 patch-id 기록은 남는다. 그 기록만으로 통과가 되면 막힌 커밋이 push된다.
-        git = self._repo(tmp_path, monkeypatch)
-        base = git("rev-parse", "HEAD")
-        feature = self._commit(git, tmp_path, "f.py", "x = 1\n")
-        rv.record_passed(base, feature)
-        git("checkout", "-q", "-b", "other", base)
-        new_base = self._commit(git, tmp_path, "unrelated.py", "y = 2\n")
-        rebased = self._commit(git, tmp_path, "f.py", "x = 1\n")
-        rv.keep_result({"blocking": 1}, "", rebased)
-        assert not rv.is_passed(new_base, rebased)
-        # 옛 커밋 자신의 통과는 그대로다. 막힌 것은 이 커밋의 결과다.
-        assert rv.is_passed(base, feature)
-
-    def test_blocked_change_does_not_pass_again_on_the_old_record_after_another_rebase(self, tmp_path, monkeypatch):
-        # 막힌 커밋을 한 번 더 rebase하면 새 커밋에는 보관된 결과가 없다. 같은 diff의 옛 통과 기록만 보면 다시 통과가 된다.
-        # 차단으로 끝난 리뷰가 갈라진 곳부터의 변경 내용(patch-id)을 막힌 것으로 남겨, 그 내용은 다른 커밋의 기록으로 통과하지 못한다.
-        git = self._repo(tmp_path, monkeypatch)
-        base = git("rev-parse", "HEAD")
-        feature = self._commit(git, tmp_path, "f.py", "x = 1\n")
-        rv.record_passed(base, feature)
-        git("checkout", "-q", "-b", "other", base)
-        new_base = self._commit(git, tmp_path, "unrelated.py", "y = 2\n")
-        rebased = self._commit(git, tmp_path, "f.py", "x = 1\n")
-        rv.keep_result({"blocking": 1}, "", rebased, diverged_from=new_base)
-        git("checkout", "-q", "-b", "again", base)
-        newer_base = self._commit(git, tmp_path, "more.py", "z = 3\n")
-        rebased_again = self._commit(git, tmp_path, "f.py", "x = 1\n")
-        assert not rv.is_passed(newer_base, rebased_again)
         # 옛 커밋 자신의 통과는 그대로다.
         assert rv.is_passed(base, feature)
-        # 그 내용이 리뷰를 통과하면 막힌 표시도 풀린다.
-        rv.keep_result({"blocking": 0}, newer_base, rebased_again)
-        git("checkout", "-q", "-b", "third", base)
-        third_base = self._commit(git, tmp_path, "third.py", "w = 4\n")
-        assert rv.is_passed(third_base, self._commit(git, tmp_path, "f.py", "x = 1\n"))
 
-    def test_commit_that_passes_after_being_blocked_is_passed_again(self, tmp_path, monkeypatch):
+    def test_amended_commit_with_the_same_diff_is_reviewed_again(self, tmp_path, monkeypatch):
         git = self._repo(tmp_path, monkeypatch)
         base = git("rev-parse", "HEAD")
-        rv.record_passed(base, self._commit(git, tmp_path, "f.py", "x = 1\n"))
-        git("checkout", "-q", "-b", "other", base)
-        new_base = self._commit(git, tmp_path, "unrelated.py", "y = 2\n")
-        rebased = self._commit(git, tmp_path, "f.py", "x = 1\n")
-        rv.keep_result({"blocking": 1}, "", rebased)
-        rv.keep_result({"blocking": 0}, new_base, rebased)
-        assert rv.is_passed(new_base, rebased)
+        feature = self._commit(git, tmp_path, "f.py", "x = 1\n")
+        rv.keep_result(_passing(), base, feature)
+        git("commit", "-q", "--amend", "-m", "f.py again")
+        amended = git("rev-parse", "HEAD")
+        assert amended != feature and not rv.is_passed(base, amended)
 
-    def test_changed_diff_after_rebase_is_not_passed(self, tmp_path, monkeypatch):
+    def test_pass_of_a_wider_review_covers_a_range_that_starts_later(self, tmp_path, monkeypatch):
+        # A -> M -> H. A부터 본 리뷰는 M..H도 본 것이다(범위의 시작이 base의 조상).
         git = self._repo(tmp_path, monkeypatch)
-        base = git("rev-parse", "HEAD")
-        rv.record_passed(base, self._commit(git, tmp_path, "f.py", "x = 1\n"))
-        git("checkout", "-q", "-b", "other", base)
-        assert not rv.is_passed(base, self._commit(git, tmp_path, "f.py", "x = 2\n"))
-
-    def test_indent_only_change_is_not_passed(self, tmp_path, monkeypatch):
-        # 파이썬은 들여쓰기가 뜻을 바꾼다. 공백을 지우고 비교하면 다른 코드를 통과로 본다.
-        git = self._repo(tmp_path, monkeypatch)
-        base = git("rev-parse", "HEAD")
-        rv.record_passed(base, self._commit(git, tmp_path, "f.py", "if a:\n    x()\n    return 1\n"))
-        git("checkout", "-q", "-b", "other", base)
-        assert not rv.is_passed(base, self._commit(git, tmp_path, "f.py", "if a:\n    x()\nreturn 1\n"))
-
-    def test_non_utf8_diff_does_not_crash(self, tmp_path, monkeypatch):
-        git = self._repo(tmp_path, monkeypatch)
-        base = git("rev-parse", "HEAD")
-        (tmp_path / "latin1.txt").write_bytes(b"caf\xe9\n")
-        git("add", "latin1.txt")
-        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "latin1")
-        head = git("rev-parse", "HEAD")
-        rv.record_passed(base, head)
-        assert rv.is_passed(base, head)
+        a = git("rev-parse", "HEAD")
+        m = self._commit(git, tmp_path, "m.py", "m = 1\n")
+        h = self._commit(git, tmp_path, "h.py", "h = 1\n")
+        rv.keep_result(_passing(), a, h)
+        assert rv.is_passed(a, h) and rv.is_passed(m, h)
