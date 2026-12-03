@@ -87,6 +87,8 @@ has_word() {
 # 키는 대소문자를 가리지 않는다. 값이 따라오지 않는 `git config core.hooksPath`는 읽기다.
 changes_hooks_path() {
   local key='(^|[[:space:]"'\''])core\.hookspath([[:space:]"'\'']|$)'
+  # 리다이렉션(2>/dev/null, > f, 2>&1, &>f)은 값이 아니다. 호출부가 & 에서 끊겨 `2>`만 남은 것도 뗀다.
+  set -- "$(printf '%s\n' "$1" | sed -E 's/[0-9&]*>>?[[:space:]]*&?[^[:space:]]*//g')"
   printf '%s\n' "$1" | grep -qiE "$key" || return 1
   if options "$1" | grep -qxE -e '--(get|get-all|get-regexp|list)|-l'; then
     return 1
@@ -127,6 +129,12 @@ is_dangerous() {
           return 0
         fi
         if has_word 'reset' && options "$COMMAND" | grep -qx -e '--hard'; then
+          return 0
+        fi
+        if has_word 'push' && forces_refspec "$COMMAND"; then
+          return 0
+        fi
+        if has_word 'config' && changes_hooks_path "$COMMAND"; then
           return 0
         fi
         ;;
