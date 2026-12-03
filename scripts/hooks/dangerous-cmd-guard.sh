@@ -91,8 +91,9 @@ has_word() {
 
 # changes_hooks_path <git config 호출부>: core.hooksPath를 설정하거나 지우는가. 읽기(--get, get, --list)는 아니다.
 # 키는 대소문자를 가리지 않는다. 값이 따라오지 않는 `git config core.hooksPath`는 읽기다.
+# 호출을 감싼 괄호·백틱이 키 바로 뒤에서 닫혀도 같은 키다: (cd x && git config --unset core.hooksPath), $(…), `…`.
 changes_hooks_path() {
-  local key='(^|[[:space:]"'\''])core\.hookspath([[:space:]"'\'']|$)'
+  local key='(^|[[:space:]"'\''])core\.hookspath([[:space:]"'\'')`]|$)'
   # 리다이렉션(2>/dev/null, > f, 2>&1, &>f)과 뒤에 붙인 셸 주석(# …)은 값이 아니다. 호출부가 & 에서 끊겨 `2>`만 남은 것도 뗀다.
   set -- "$(printf '%s\n' "$1" | sed -E -e 's/[0-9&]*>>?[[:space:]]*&?[^[:space:]]*//g' -e 's/[[:space:]]#.*$//')"
   printf '%s\n' "$1" | grep -qiE "$key" || return 1

@@ -130,6 +130,12 @@ def _decision(command):
     # 경로 안에 하위 명령과 같은 낱말이 있어도 그 뒤의 전역 옵션을 본다
     'git -C "/Volumes/my push dir" -c core.hooksPath=/dev/null push fork main',
     "git config core.hooksPath .x # 바꾼다",
+    # 호출을 감싼 괄호·명령 치환·백틱이 키 바로 뒤에서 닫혀도 같은 명령이다
+    "(git config --unset core.hooksPath)",
+    "(cd repo && git config --unset core.hooksPath)",
+    "(cd repo && git config unset core.hooksPath)",
+    "x=$(git config --unset core.hooksPath)",
+    "x=`git config --unset-all core.hooksPath`",
 ])
 def test_dangerous_commands_are_denied(command):
     assert _decision(command) == "deny"
@@ -211,6 +217,12 @@ def test_dangerous_commands_are_denied(command):
     # -c 는 git의 전역 옵션일 때만 본다. 하위 명령 뒤의 검색 문구·메시지에 같은 글이 있어도 막지 않는다
     'git log --grep "-c core.hooksPath=x"',
     'git commit -m "note: -c core.hooksPath=x is refused by the guard"',
+    # 괄호·명령 치환·백틱 안에서 읽는 것도 읽기다(값을 변수에 담거나 비교하는 흔한 꼴)
+    "hooks=$(git config core.hooksPath)",
+    'echo "$(git config core.hooksPath)"',
+    "x=`git config core.hooksPath`",
+    "(cd repo && git config --get core.hooksPath)",
+    '[ "$(git config core.hooksPath)" = .githooks ] && echo ok',
 ])
 def test_normal_commands_pass(command):
     assert _decision(command) == "allow"
