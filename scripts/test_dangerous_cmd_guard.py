@@ -136,6 +136,9 @@ def _decision(command):
     "(cd repo && git config unset core.hooksPath)",
     "x=$(git config --unset core.hooksPath)",
     "x=`git config --unset-all core.hooksPath`",
+    # 키 뒤에 온 옵션은 git이 값으로 읽는다: `<키> --get`은 값을 "--get"으로 바꾼다(git 2.54에서 확인)
+    "git config core.hooksPath --get",
+    "git config core.hooksPath --unset",
 ])
 def test_dangerous_commands_are_denied(command):
     assert _decision(command) == "deny"
@@ -223,6 +226,10 @@ def test_dangerous_commands_are_denied(command):
     "x=`git config core.hooksPath`",
     "(cd repo && git config --get core.hooksPath)",
     '[ "$(git config core.hooksPath)" = .githooks ] && echo ok',
+    # 감싼 괄호·백틱이 닫힌 뒤의 글은 그 호출의 인자가 아니다. 거기 있는 set·--unset은 하위 명령도 옵션도 아니다
+    'echo "$(git config core.hooksPath) is set locally"',
+    'echo "$(git config core.hooksPath) --unset was not used"',
+    'echo "hooks: `git config core.hooksPath` unset by nobody"',
 ])
 def test_normal_commands_pass(command):
     assert _decision(command) == "allow"

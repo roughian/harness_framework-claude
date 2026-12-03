@@ -92,16 +92,19 @@ has_word() {
 # changes_hooks_path <git config 호출부>: core.hooksPath를 설정하거나 지우는가. 읽기(--get, get, --list)는 아니다.
 # 키는 대소문자를 가리지 않는다. 값이 따라오지 않는 `git config core.hooksPath`는 읽기다.
 # 호출을 감싼 괄호·백틱이 키 바로 뒤에서 닫혀도 같은 키다: (cd x && git config --unset core.hooksPath), $(…), `…`.
+# 하위 명령(set, unset)과 옵션은 키 앞까지만 본다. git은 키 뒤의 낱말을 값으로 읽고(`<키> --get`은 값을 "--get"으로 바꾼다),
+# 감싼 괄호가 닫힌 뒤의 글은 그 호출의 것이 아니다(echo "$(git config core.hooksPath) is set locally"의 set).
 changes_hooks_path() {
-  local key='(^|[[:space:]"'\''])core\.hookspath([[:space:]"'\'')`]|$)'
+  local key='(^|[[:space:]"'\''])core\.hookspath([[:space:]"'\'')`]|$)' before
   # 리다이렉션(2>/dev/null, > f, 2>&1, &>f)과 뒤에 붙인 셸 주석(# …)은 값이 아니다. 호출부가 & 에서 끊겨 `2>`만 남은 것도 뗀다.
   set -- "$(printf '%s\n' "$1" | sed -E -e 's/[0-9&]*>>?[[:space:]]*&?[^[:space:]]*//g' -e 's/[[:space:]]#.*$//')"
   printf '%s\n' "$1" | grep -qiE "$key" || return 1
-  if options "$1" | grep -qxE -e '--(get|get-all|get-regexp|list)|-l'; then
+  before=$(printf '%s\n' "$1" | grep -oiE '^.*core\.hookspath')
+  if options "$before" | grep -qxE -e '--(get|get-all|get-regexp|list)|-l'; then
     return 1
   fi
-  printf '%s\n' "$1" | grep -qE '[[:space:]](set|unset)[[:space:]]' && return 0
-  options "$1" | grep -qxE -e '--(unset|unset-all|replace-all|add)' && return 0
+  printf '%s\n' "$before" | grep -qE '[[:space:]](set|unset)[[:space:]]' && return 0
+  options "$before" | grep -qxE -e '--(unset|unset-all|replace-all|add)' && return 0
   printf '%s\n' "$1" | grep -qiE "core\.hookspath[\"']?[[:space:]]+[^[:space:]]"
 }
 
