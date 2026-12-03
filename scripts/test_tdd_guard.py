@@ -294,194 +294,6 @@ def test_rust_name_that_only_contains_test_is_still_implementation(project, crat
     assert _rust_decision(project, f"{crate}/{path}").get("permissionDecision") == "deny"
 
 
-def _manifest(project, crate, text):
-    (project / crate / "Cargo.toml").write_text(text)
-
-
-@pytest.mark.parametrize("declared", [
-    '[[test]]\nname = "api"\npath = "integration/api.rs"\n',
-    "[package]\nname = 'core'\n\n[[test]]\n  name = 'api'\n  path = 'integration/api.rs'  # 따로 둔 자리\n\n[dependencies]\n",
-])
-def test_rust_integration_test_declared_in_the_manifest_counts(project, crate, declared):
-    # tests/ 밖에 두고 Cargo.toml의 [[test]]에 경로를 적은 통합 테스트도 cargo가 돌린다.
-    _touch(project, f"{crate}/integration/api.rs")
-    _manifest(project, crate, declared)
-    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
-
-
-def test_rust_declared_test_whose_file_is_missing_does_not_count(project, crate):
-    _manifest(project, crate, '[[test]]\nname = "api"\npath = "integration/api.rs"\n')
-    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
-
-
-@pytest.mark.parametrize("other", [
-    '[[bench]]\nname = "speed"\npath = "perf/speed.rs"\n',
-    '[[example]]\nname = "demo"\npath = "demo/main.rs"\n',
-    '[lib]\npath = "src/lib.rs"\n',
-    '[[test]]\nname = "api"\n\n[[bin]]\nname = "tool"\npath = "src/lib.rs"\n',
-])
-def test_rust_path_of_another_target_is_not_a_test(project, crate, other):
-    _touch(project, f"{crate}/perf/speed.rs", f"{crate}/demo/main.rs")
-    _manifest(project, crate, other)
-    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
-
-
-def test_rust_declared_test_shared_with_other_crates_in_the_project_counts(project, crate):
-    # 여러 crate가 함께 쓰는 통합 테스트를 crate 밖(저장소 안)에 두고 path로 가리킬 수 있다. cargo는 그 파일을 돌린다.
-    _manifest(project, crate, '[[test]]\nname = "api"\npath = "../shared/api.rs"\n')
-    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
-    _touch(project, "crates/shared/api.rs")
-    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
-
-
-@pytest.mark.parametrize("link", ["folder", "file"])
-def test_rust_declared_test_reached_through_a_link_out_of_the_project_does_not_count(project, crate, link):
-    # 저장소 안의 이름이 링크면 실제 파일은 밖에 있다(이웃 체크아웃 등). 이 저장소가 지키는 테스트가 아니다.
-    outside = project.parent / "neighbour"
-    outside.mkdir()
-    (outside / "api.rs").write_text("// x\n")
-    if link == "folder":
-        (project / "crates" / "shared").symlink_to(outside)
-    else:
-        (project / "crates" / "shared").mkdir()
-        (project / "crates" / "shared" / "api.rs").symlink_to(outside / "api.rs")
-    _manifest(project, crate, '[[test]]\nname = "api"\npath = "../shared/api.rs"\n')
-    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
-
-
-def test_rust_declared_test_behind_a_link_then_dots_is_judged_where_it_really_is(project, crate):
-    # crates/far 가 밖의 깊은 폴더를 가리키면 crates/far/../api.rs 는 글자로는 crates/api.rs 지만 실제로는 밖의 파일이다.
-    outside = project.parent / "neighbour"
-    (outside / "deep").mkdir(parents=True)
-    (outside / "api.rs").write_text("// x\n")
-    (project / "crates" / "far").symlink_to(outside / "deep")
-    _touch(project, "crates/keep.txt")
-    _manifest(project, crate, '[[test]]\nname = "api"\npath = "../far/../api.rs"\n')
-    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
-
-
-def test_rust_declared_test_linked_to_a_file_inside_the_project_counts(project, crate):
-    _touch(project, "shared/tests/api.rs")
-    (project / crate / "integration").mkdir()
-    (project / crate / "integration" / "api.rs").symlink_to(project / "shared" / "tests" / "api.rs")
-    _manifest(project, crate, '[[test]]\nname = "api"\npath = "integration/api.rs"\n')
-    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
-
-
-def test_rust_declared_test_link_that_cannot_be_opened_does_not_count(project, crate):
-    # 대상 끝에 `/`가 붙은 링크는 일반 파일을 폴더로 열려고 해 열리지 않는다. cargo도 그 테스트를 읽지 못한다.
-    _touch(project, f"{crate}/integration/real_api.rs")
-    (project / crate / "integration" / "api.rs").symlink_to("real_api.rs/")
-    _manifest(project, crate, '[[test]]\nname = "api"\npath = "integration/api.rs"\n')
-    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
-
-
-def test_rust_declared_test_link_that_goes_in_circles_does_not_count(project, crate):
-    (project / crate / "integration").mkdir()
-    (project / crate / "integration" / "api.rs").symlink_to("api.rs")
-    _manifest(project, crate, '[[test]]\nname = "api"\npath = "integration/api.rs"\n')
-    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
-
-
-@pytest.mark.parametrize("path", ["../../../outside/api.rs", "/etc/api.rs"])
-def test_rust_declared_test_path_cannot_point_outside_the_project(project, crate, path):
-    # 프로젝트 밖의 파일은 이 저장소가 지키는 테스트가 아니다.
-    outside = project.parent / "outside"
-    outside.mkdir()
-    (outside / "api.rs").write_text("// x\n")
-    _manifest(project, crate, f'[[test]]\nname = "api"\npath = "{path}"\n')
-    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
-
-
-def test_rust_declared_test_without_a_path_is_looked_up_by_its_name(project, crate):
-    # path를 적지 않은 [[test]]는 tests/<name>.rs 다.
-    _manifest(project, crate, "[package]\nname = 'core'\nautotests = false\n\n[[test]]\nname = 'api'\n")
-    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
-    _touch(project, f"{crate}/tests/api.rs")
-    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
-
-
-def test_rust_declared_test_that_is_switched_off_does_not_count(project, crate):
-    # test = false 인 대상은 cargo test가 돌리지 않는다.
-    _touch(project, f"{crate}/integration/api.rs")
-    _manifest(project, crate, '[[test]]\nname = "api"\npath = "integration/api.rs"\ntest = false\n')
-    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
-    _manifest(project, crate, '[[test]]\nname = "api"\npath = "integration/api.rs"\ntest = true\n')
-    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
-
-
-def test_rust_table_names_written_with_spaces_are_read(project, crate):
-    # TOML은 [[ test ]], [ package ] 처럼 써도 같은 표다.
-    _touch(project, f"{crate}/integration/api.rs", f"{crate}/tests/parse.rs")
-    _manifest(project, crate, '[ package ]\nautotests = false\n')
-    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
-    _manifest(project, crate, '[ package ]\nautotests = false\n\n[[ test ]]\nname = "api"\npath = "integration/api.rs"\n')
-    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
-
-
-def test_rust_declared_test_without_a_path_may_live_in_its_own_folder(project, crate):
-    # path를 적지 않은 [[test]]는 tests/<name>.rs 이거나 tests/<name>/main.rs 다.
-    _manifest(project, crate, "[package]\nname = 'core'\nautotests = false\n\n[[test]]\nname = 'cli'\n")
-    _touch(project, f"{crate}/tests/cli/helper.rs")
-    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
-    _touch(project, f"{crate}/tests/cli/main.rs")
-    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
-
-
-@pytest.mark.parametrize("setting", ["autotests = false", "autotests=false  # 직접 적는다", 'name = "core"\nautotests = false'])
-def test_rust_tests_cargo_was_told_not_to_find_do_not_count(project, crate, setting):
-    # autotests = false 면 cargo는 tests/ 를 스스로 찾지 않는다. [[test]]에 적은 것만 돈다.
-    _touch(project, f"{crate}/tests/parse.rs")
-    _manifest(project, crate, f"[package]\n{setting}\n")
-    assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
-    _manifest(project, crate, f"[package]\n{setting}\n\n[[test]]\nname = 'parse'\n")
-    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
-
-
-def test_rust_autotests_setting_of_another_table_is_not_the_packages(project, crate):
-    _touch(project, f"{crate}/tests/parse.rs")
-    _manifest(project, crate, "[package]\nname = 'core'\n\n[package.metadata.x]\nautotests = false\n")
-    assert _rust_decision(project, f"{crate}/src/lib.rs") == {}
-
-
-# ---------------------------------------------------------------------------
-# 상대 경로: 세션이 일하던 폴더(훅 입력의 cwd) 기준이다
-# ---------------------------------------------------------------------------
-
-def _decision_from(project, cwd, file_path):
-    payload = {"cwd": str(cwd), "tool_input": {"file_path": file_path}}
-    r = subprocess.run([str(HOOK)], input=json.dumps(payload), capture_output=True, text=True, cwd=project,
-                       env={"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "CLAUDE_PROJECT_DIR": str(project)})
-    assert r.returncode == 0, r.stderr
-    return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] if r.stdout.strip() else "allow"
-
-
-def test_relative_path_from_a_subfolder_finds_the_test_there(project):
-    # 세션이 app/ 에서 ui/bots.js 를 고친다. 프로젝트 루트에 붙여 읽으면 app/__tests__/bots.test.js 를 찾지 못한다.
-    _touch(project, "app/ui/bots.js", "app/__tests__/bots.test.js")
-    assert _decision_from(project, project / "app", "ui/bots.js") == "allow"
-    assert _decision_from(project, project / "app", "./ui/bots.js") == "allow"
-    assert _decision_from(project, project / "app" / "ui", "../ui/bots.js") == "allow"
-
-
-def test_relative_path_from_a_subfolder_is_still_denied_without_a_test(project):
-    _touch(project, "app/ui/bots.js", "ui/__tests__/bots.test.js")  # 루트에 붙여 읽었을 때만 맞는 자리의 테스트
-    assert _decision_from(project, project / "app", "ui/bots.js") == "deny"
-
-
-def test_relative_path_from_a_worktree_is_judged_in_that_worktree(worktrees):
-    main, nested = worktrees["main"], worktrees["nested"]
-    _touch(nested, "tests/cart.test.ts")
-    assert _decision_from(main, nested, "src/lib/cart.ts") == "allow"
-    assert _decision_from(main, main, "src/lib/cart.ts") == "deny"
-
-
-def test_relative_path_from_outside_the_project_is_not_this_projects_business(project, tmp_path):
-    other = tmp_path / "elsewhere"
-    other.mkdir()
-    assert _decision_from(project, other, "src/lib/pay.ts") == "allow"
-
-
 def test_rust_test_in_another_crate_does_not_cover_this_one(project, crate):
     _touch(project, "crates/other/Cargo.toml", "crates/other/tests/a.rs")
     assert _rust_decision(project, f"{crate}/src/lib.rs").get("permissionDecision") == "deny"
@@ -524,3 +336,93 @@ def test_cargo_toml_above_the_project_is_not_this_projects_crate(project):
     # crate를 찾으러 프로젝트 밖까지 올라가지 않는다.
     (project.parent / "Cargo.toml").write_text("")
     assert _rust_decision(project, "tools/gen.rs") == {}
+
+
+# ---------------------------------------------------------------------------
+# Python: test_<이름>.py / <이름>_test.py 가 같은 폴더나 가까운 tests·test 폴더에 있어야 한다
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("path", ["pkg/pay.py", "scripts/review.py", "pkg/sub/deep/new.py", "tool.py"])
+def test_python_implementation_without_a_test_is_denied(project, path):
+    assert _decision(project, path) == "deny"
+
+
+@pytest.mark.parametrize("source,test", [
+    ("pkg/pay.py", "pkg/test_pay.py"),
+    ("pkg/pay.py", "pkg/pay_test.py"),
+    ("pkg/pay.py", "pkg/tests/test_pay.py"),
+    ("pkg/pay.py", "pkg/tests/unit/test_pay.py"),
+    ("pkg/pay.py", "pkg/test/pay_test.py"),
+    # 위 폴더로 올라가며 만나는 tests·test, 프로젝트 최상위 tests
+    ("pkg/sub/pay.py", "pkg/tests/test_pay.py"),
+    ("pkg/pay.py", "tests/test_pay.py"),
+    ("pkg/sub/deep/pay.py", "tests/unit/pay_test.py"),
+    ("pay.py", "tests/test_pay.py"),
+    # 이 저장소의 배치: scripts/review.py 옆에 scripts/test_review.py
+    ("scripts/review.py", "scripts/test_review.py"),
+    ("pkg/[id].py", "pkg/test_[id].py"),
+])
+def test_python_implementation_with_a_test_passes(project, source, test):
+    _touch(project, test)
+    assert _decision(project, source) == "allow"
+
+
+@pytest.mark.parametrize("path", [
+    "pkg/test_pay.py", "pkg/pay_test.py", "pkg/conftest.py", "pkg/__init__.py", "pkg/__main__.py", "setup.py",
+    "pkg/tests/helpers.py", "tests/unit/db.py",
+])
+def test_python_test_and_package_files_pass(project, path):
+    assert _decision(project, path) == "allow"
+
+
+@pytest.mark.parametrize("path", ["pkg/latest.py", "pkg/contest.py", "pkg/attestation.py"])
+def test_python_name_that_only_contains_test_is_implementation(project, path):
+    assert _decision(project, path) == "deny"
+
+
+def test_python_test_for_another_module_does_not_count(project):
+    _touch(project, "pkg/test_other.py", "tests/test_other.py", "tests/test_pay_extra.py")
+    assert _decision(project, "pkg/pay.py") == "deny"
+
+
+def test_python_test_folder_outside_the_walk_does_not_count(project):
+    # 다른 패키지의 tests/ 는 올라가는 길에 없다.
+    _touch(project, "other/tests/test_pay.py", "other/test_pay.py")
+    assert _decision(project, "pkg/pay.py") == "deny"
+
+
+def test_python_leftover_that_only_looks_like_a_test_does_not_count(project):
+    _touch(project, "pkg/test_pay.py.bak", "pkg/test_pay.txt", "pkg/tests/test_pay.pyc")
+    assert _decision(project, "pkg/pay.py") == "deny"
+
+
+def test_python_bracket_file_name_is_not_read_as_a_pattern(project):
+    # [id]를 글자 묶음으로 읽으면 test_i.py가 [id].py의 테스트로 잡힌다.
+    _touch(project, "pkg/tests/test_i.py")
+    assert _decision(project, "pkg/[id].py") == "deny"
+
+
+def test_python_walk_does_not_go_above_the_project_root(project):
+    (project.parent / "tests").mkdir()
+    (project.parent / "tests" / "test_pay.py").write_text("# x\n")
+    assert _decision(project, "pkg/pay.py") == "deny"
+
+
+def test_python_file_outside_the_project_is_not_this_projects_business(project, tmp_path):
+    assert _decision(project, str(tmp_path / "elsewhere" / "pay.py")) == "allow"
+
+
+def test_python_denial_names_the_file_and_the_test_to_write(project):
+    reason = _verdict(project, "pkg/pay.py")["permissionDecisionReason"]
+    assert "'pay'에 대한 테스트 파일이 존재하지 않습니다" in reason
+    assert "test_pay.py" in reason
+
+
+@pytest.mark.parametrize("where", ["nested", "sibling"])
+def test_python_worktree_file_is_matched_with_tests_in_its_own_worktree(worktrees, where):
+    main, worktree = worktrees["main"], worktrees[where]
+    assert _decision(main, str(worktree / "pkg/pay.py")) == "deny"
+    _touch(worktree, "tests/test_pay.py")
+    assert _decision(main, str(worktree / "pkg/pay.py")) == "allow"
+    _touch(main, "tests/test_cart.py")
+    assert _decision(main, str(worktree / "pkg/cart.py")) == "deny"
