@@ -339,7 +339,7 @@ def test_cargo_toml_above_the_project_is_not_this_projects_crate(project):
 
 
 # ---------------------------------------------------------------------------
-# Python: test_<이름>.py / test_<이름>_*.py / <이름>_test.py 가 같은 폴더나 가까운 tests·test 폴더에 있어야 한다
+# Python: test_<이름>.py / test_<이름>_*.py 가 같은 폴더나 가까운 tests·test 폴더에 있어야 한다
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("path", ["pkg/pay.py", "scripts/review.py", "pkg/sub/deep/new.py", "tool.py"])
@@ -349,14 +349,13 @@ def test_python_implementation_without_a_test_is_denied(project, path):
 
 @pytest.mark.parametrize("source,test", [
     ("pkg/pay.py", "pkg/test_pay.py"),
-    ("pkg/pay.py", "pkg/pay_test.py"),
     ("pkg/pay.py", "pkg/tests/test_pay.py"),
     ("pkg/pay.py", "pkg/tests/unit/test_pay.py"),
-    ("pkg/pay.py", "pkg/test/pay_test.py"),
+    ("pkg/pay.py", "pkg/test/test_pay.py"),
     # 위 폴더로 올라가며 만나는 tests·test, 프로젝트 최상위 tests
     ("pkg/sub/pay.py", "pkg/tests/test_pay.py"),
     ("pkg/pay.py", "tests/test_pay.py"),
-    ("pkg/sub/deep/pay.py", "tests/unit/pay_test.py"),
+    ("pkg/sub/deep/pay.py", "tests/unit/test_pay.py"),
     ("pay.py", "tests/test_pay.py"),
     # 이 저장소의 배치: scripts/review.py 옆에 scripts/test_review.py
     ("scripts/review.py", "scripts/test_review.py"),
@@ -371,7 +370,16 @@ def test_python_implementation_with_a_test_passes(project, source, test):
     assert _decision(project, source) == "allow"
 
 
+@pytest.mark.parametrize("test", ["pkg/pay_test.py", "pkg/tests/pay_test.py", "pkg/test/pay_test.py", "tests/unit/pay_test.py"])
+def test_python_suffix_named_test_does_not_count(project, test):
+    # <이름>_test.py는 pytest만 기본으로 모은다. unittest(기본 패턴 test*.py)로 도는 프로젝트에서는 있어도 돌지 않는다.
+    # 두 실행기가 모두 모으는 이름(test_ 로 시작)만 테스트가 있는 것으로 본다.
+    _touch(project, test)
+    assert _decision(project, "pkg/pay.py") == "deny"
+
+
 @pytest.mark.parametrize("path", [
+    # pay_test.py: 테스트로 세지는 않아도(위) 쓰는 것은 막지 않는다. 그렇게 이름 짓는 프로젝트가 테스트 파일을 못 쓰게 된다.
     "pkg/test_pay.py", "pkg/pay_test.py", "pkg/conftest.py", "pkg/__init__.py", "pkg/__main__.py", "setup.py",
     "pkg/tests/helpers.py", "tests/unit/db.py",
     # 앱 폴더에 테스트를 한 파일로 두는 배치(Django의 app/tests.py). 테스트 파일을 쓰는 것을 막으면 안 된다.

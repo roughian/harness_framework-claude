@@ -157,7 +157,7 @@ case "$NAME" in
   *.py)
     BASENAME="${NAME%.py}"
     # 테스트 파일이거나 테스트가 필요 없는 파일: test_*.py, *_test.py, tests.py(앱 폴더에 테스트를 한 파일로 둔 배치),
-    # conftest.py, 패키지·진입점·설치 파일.
+    # conftest.py, 패키지·진입점·설치 파일. 여기서는 쓰는 것을 막지 않을 이름을 넓게 잡는다(아래의 "테스트가 있는가"와 다르다).
     # (tests/ 아래는 위에서 이미 통과했다.)
     case "$NAME" in
       test_*.py|*_test.py|tests.py|conftest.py|__init__.py|__main__.py|setup.py)
@@ -165,11 +165,13 @@ case "$NAME" in
         ;;
     esac
 
-    # 테스트 파일 이름: test_<이름>.py, <이름>_test.py, 그리고 한 모듈의 테스트를 나눠 둔 test_<이름>_<무엇>.py.
+    # 테스트 파일 이름: test_<이름>.py, 그리고 한 모듈의 테스트를 나눠 둔 test_<이름>_<무엇>.py.
+    # <이름>_test.py는 세지 않는다. pytest만 기본으로 모으고 unittest(기본 패턴 test*.py)는 모으지 않아,
+    # 그 파일이 있어도 테스트가 돌지 않는 프로젝트가 있다. 두 실행기가 모두 모으는 이름만 본다.
     # 같은 폴더, 그리고 파일의 폴더에서 프로젝트 루트까지 올라가며 만나는 tests·test 폴더 아래 어디든.
     # find -name은 패턴이라 [id].py 같은 이름의 [ ] * ? 를 글자 그대로 맞추게 한다.
     PATTERN=$(printf '%s' "$BASENAME" | sed 's/[][*?\\]/\\&/g')
-    TEST_NAMES=(-name "test_${PATTERN}.py" -o -name "test_${PATTERN}_*.py" -o -name "${PATTERN}_test.py")
+    TEST_NAMES=(-name "test_${PATTERN}.py" -o -name "test_${PATTERN}_*.py")
     DIR=$(dirname "$PROJECT_ROOT/$REL")
     TEST_FOUND=false
     if find "$DIR" -maxdepth 1 -type f \( "${TEST_NAMES[@]}" \) -print -quit 2>/dev/null | grep -q .; then
