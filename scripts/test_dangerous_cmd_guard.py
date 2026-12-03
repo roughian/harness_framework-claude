@@ -117,6 +117,13 @@ def _decision(command):
     "git push --no\\\n-verify fork main",
     "git config core.hooks\\\nPath x",
     "git push origin \\\n  +main",
+    # 전역 옵션의 경로 안 & 때문에 호출부가 끊겨 하위 명령을 알 수 없어도 같다
+    'git -C "/Volumes/R&D/repo" push origin +main',
+    'git -C "/Volumes/R&D/repo" push --dry-run origin "+HEAD:main"',
+    'git -C "/Volumes/R&D/repo" config core.hooksPath x',
+    'git -C "/Volumes/R&D/repo" config --unset core.hooksPath',
+    "git config core.hooksPath .x 2>/dev/null",
+    "git config core.hooksPath .x >/dev/null 2>&1",
 ])
 def test_dangerous_commands_are_denied(command):
     assert _decision(command) == "deny"
@@ -182,6 +189,17 @@ def test_dangerous_commands_are_denied(command):
     # 줄 잇기로 나눈 평범한 명령
     "git push \\\n  fork main",
     "rm -r \\\n build",
+    # 하위 명령을 알 수 없는 경우(경로 안의 &)에도 평범한 push와 읽기는 통과한다
+    'git -C "/Volumes/R&D/repo" push origin main',
+    'git -C "/Volumes/R&D/repo" config --get core.hooksPath',
+    'git -C "/Volumes/R&D/repo" config core.hooksPath',
+    # 리다이렉션은 값이 아니다: 읽기다
+    "git config core.hooksPath 2>/dev/null",
+    "git config core.hooksPath >/dev/null",
+    "git config core.hooksPath > /dev/null",
+    "git config core.hooksPath 2>&1",
+    "git config core.hooksPath &>/dev/null",
+    "git config --global core.hooksPath 2>/dev/null",
 ])
 def test_normal_commands_pass(command):
     assert _decision(command) == "allow"
