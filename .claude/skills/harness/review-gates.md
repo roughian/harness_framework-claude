@@ -10,7 +10,7 @@
 
 - 리뷰어는 리뷰 대상이 아니라 **기준 커밋(base)의 REVIEW.md**로 판정한다(`review.py`가 프롬프트에 붙인다). 변경이 자기를 판정하는 기준을 고칠 수 없게 하기 위해서다. REVIEW.md를 고친 변경은 merge된 뒤의 리뷰부터 새 기준이 적용된다.
 - 게이트 자체(REVIEW.md, `harness.config.json`, 리뷰·실행 스크립트, 훅, `.claude/`)를 고친 변경은 크기와 관계없이 교차 리뷰한다(`review.full_review_paths`).
-- **통과 판정**은 그 커밋의 리뷰 결과 한 건(`.git/harness-review/results/<커밋>.json`)으로 한다(`review.passing_review`). 차단 0건이고, 커밋된 내용만 본 리뷰이고, 그 리뷰가 본 범위가 판정하려는 범위를 덮어야 통과다. pre-push와 `--watch`의 merge가 같은 판정을 쓰고, 위험도도 그 결과에서 읽는다. rebase·amend로 커밋이 바뀌면 내용이 같아도 다시 리뷰한다. 이유: 같은 내용의 다른 커밋까지 통과로 치려고 둔 기록 파일·막힌 목록·잠금에서 구멍이 계속 나왔다. 리뷰 한 번(몇 분)이 그 장치를 지키는 비용보다 싸다.
+- **통과 판정**은 그 커밋의 리뷰 결과 한 건(`.git/harness-review/results/<커밋>.json`)으로 한다(`review.passing_review`). 차단 0건이고, 커밋된 내용만 본 리뷰이고, 그 리뷰가 본 범위가 판정하려는 범위를 덮어야 통과다. pre-push와 `--watch`의 merge가 같은 판정을 쓰고, 위험도도 그 결과에서 읽는다. rebase·amend로 커밋이 바뀌면 내용이 같아도 다시 리뷰한다. 이유: 같은 내용의 다른 커밋까지 통과로 치려고 둔 기록 파일·막힌 목록·잠금에서 구멍이 계속 나왔다. 리뷰 한 번(몇 분)이 그 장치를 지키는 비용보다 싸다. 옛 버전이 남긴 통과 기록 파일(`.git/harness-review/passed`)은 읽지 않는다. 옛 코드로 도는 worktree가 남아 있는 동안에는 결과를 보관할 때 그 커밋의 옛 줄만 지운다(`review._drop_legacy_rows`).
 - 이 프로젝트의 게이트는 `/review`(= `scripts/review.py`)다. Claude Code 내장 `/code-review`는 REVIEW.md를 읽지 않고(CLAUDE.md만 따른다) 리뷰 결과도 남기지 않으므로, 추가로 한 번 더 보는 용도로만 쓴다.
 - 커밋에는 리뷰를 걸지 않는다. 커밋마다 리뷰하면 가장 느려지고, push 전 리뷰와 겹친다.
 - 로컬 게이트는 **실수로 리뷰를 건너뛰는 것**만 막는다(dangerous-cmd-guard가 AI 세션의 `--no-verify`, `HARNESS_SKIP_GIT_REVIEW=`, `core.hooksPath` 바꾸기를 막는다). 의도적 우회는 막지 않는다. 이 게이트와, 뒤에서 다시 판정하는 훅(tdd-guard, stop-verify)은 일찍 알리는 장치라 드문 설정·철자까지 막으려고 코드를 보태지 않는다(CLAUDE.md `## 함정`). GitHub 상태 체크 `AI Review`는 표시용이다(merge를 막지 않는다).

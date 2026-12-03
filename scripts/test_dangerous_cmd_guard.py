@@ -124,6 +124,12 @@ def _decision(command):
     'git -C "/Volumes/R&D/repo" config --unset core.hooksPath',
     "git config core.hooksPath .x 2>/dev/null",
     "git config core.hooksPath .x >/dev/null 2>&1",
+    # 경로 안의 & 뒤에 온 전역 옵션 -c 도 같다(호출부가 끊겨 하위 명령을 알 수 없는 길)
+    'git -C "/fixture/R&D" -c core.hooksPath=.githooks status',
+    'git -C "/Volumes/R&D/repo" -c core.hookspath=/dev/null push fork main',
+    # 경로 안에 하위 명령과 같은 낱말이 있어도 그 뒤의 전역 옵션을 본다
+    'git -C "/Volumes/my push dir" -c core.hooksPath=/dev/null push fork main',
+    "git config core.hooksPath .x # 바꾼다",
 ])
 def test_dangerous_commands_are_denied(command):
     assert _decision(command) == "deny"
@@ -200,6 +206,11 @@ def test_dangerous_commands_are_denied(command):
     "git config core.hooksPath 2>&1",
     "git config core.hooksPath &>/dev/null",
     "git config --global core.hooksPath 2>/dev/null",
+    # 셸 주석도 값이 아니다
+    "git config core.hooksPath # 설치 확인",
+    # -c 는 git의 전역 옵션일 때만 본다. 하위 명령 뒤의 검색 문구·메시지에 같은 글이 있어도 막지 않는다
+    'git log --grep "-c core.hooksPath=x"',
+    'git commit -m "note: -c core.hooksPath=x is refused by the guard"',
 ])
 def test_normal_commands_pass(command):
     assert _decision(command) == "allow"

@@ -156,10 +156,11 @@ case "$NAME" in
     ;;
   *.py)
     BASENAME="${NAME%.py}"
-    # 테스트 파일이거나 테스트가 필요 없는 파일: test_*.py, *_test.py, conftest.py, 패키지·진입점·설치 파일.
+    # 테스트 파일이거나 테스트가 필요 없는 파일: test_*.py, *_test.py, tests.py(앱 폴더에 테스트를 한 파일로 둔 배치),
+    # conftest.py, 패키지·진입점·설치 파일.
     # (tests/ 아래는 위에서 이미 통과했다.)
     case "$NAME" in
-      test_*.py|*_test.py|conftest.py|__init__.py|__main__.py|setup.py)
+      test_*.py|*_test.py|tests.py|conftest.py|__init__.py|__main__.py|setup.py)
         exit 0
         ;;
     esac

@@ -47,12 +47,18 @@ SHELL_WORD='^[[:space:]]*(("([^"\\]|\\.)*"|'\''[^'\'']*'\''|\\.|\$\([^()]*\)|`[^
 # git_subcommand <호출부>: git 뒤의 전역 옵션과 그 인자(-C <경로>, -c <설정>, --git-dir <경로> …)를 건너뛴 첫 낱말.
 # 하위 명령에 닿기 전에 낱말이 끝나는 곳을 알 수 없으면 ?를 낸다: 따옴표가 호출부 안에서 닫히지 않았거나
 # (문자열 안의 ; & | 에서 호출부가 끊긴다) 명령 치환이 겹쳐 있다.
+# 둘째 인자로 globals를 주면 하위 명령 대신 그 앞의 글(전역 옵션과 그 인자)을 낸다.
 git_subcommand() {
-  local rest="${1#*git}" word skip_next=""
+  local all="${1#*git}" want="${2:-}" rest word skip_next=""
+  rest="$all"
   while [[ $rest =~ $SHELL_WORD ]]; do
     word=${BASH_REMATCH[1]}
     rest=${rest:${#BASH_REMATCH[0]}}
     if [ -z "$skip_next" ] && [ "${word#-}" = "$word" ]; then
+      if [ "$want" = globals ]; then
+        printf '%s' "${all:0:$(( ${#all} - ${#rest} - ${#BASH_REMATCH[0]} ))}"
+        return
+      fi
       # 따옴표를 붙여 적은 하위 명령("reset", \reset)도 같은 명령이다.
       printf '%s' "$word" | tr -d "\"'\\\\"
       return
@@ -87,8 +93,8 @@ has_word() {
 # 키는 대소문자를 가리지 않는다. 값이 따라오지 않는 `git config core.hooksPath`는 읽기다.
 changes_hooks_path() {
   local key='(^|[[:space:]"'\''])core\.hookspath([[:space:]"'\'']|$)'
-  # 리다이렉션(2>/dev/null, > f, 2>&1, &>f)은 값이 아니다. 호출부가 & 에서 끊겨 `2>`만 남은 것도 뗀다.
-  set -- "$(printf '%s\n' "$1" | sed -E 's/[0-9&]*>>?[[:space:]]*&?[^[:space:]]*//g')"
+  # 리다이렉션(2>/dev/null, > f, 2>&1, &>f)과 뒤에 붙인 셸 주석(# …)은 값이 아니다. 호출부가 & 에서 끊겨 `2>`만 남은 것도 뗀다.
+  set -- "$(printf '%s\n' "$1" | sed -E -e 's/[0-9&]*>>?[[:space:]]*&?[^[:space:]]*//g' -e 's/[[:space:]]#.*$//')"
   printf '%s\n' "$1" | grep -qiE "$key" || return 1
   if options "$1" | grep -qxE -e '--(get|get-all|get-regexp|list)|-l'; then
     return 1
@@ -103,8 +109,13 @@ forces_refspec() {
   printf '%s\n' "$1" | grep -qE "(^|[[:space:]])[\"']?\\+[^[:space:]]"
 }
 
+# overrides_hooks_path <글>: git 전역 옵션 `-c core.hooksPath=<경로>`가 있는가. 그 호출 동안 리뷰 훅 경로를 바꾼다.
+overrides_hooks_path() {
+  printf '%s\n' "$1" | grep -qiE '(^|[[:space:]])-c[[:space:]]*["'\'']?core\.hookspath='
+}
+
 is_dangerous() {
-  local call
+  local call sub
   if printf '%s\n' "$COMMAND" | grep -qE 'DROP[[:space:]]+TABLE|git[[:space:]].*--no-verify|HARNESS_SKIP_GIT_REVIEW='; then
     return 0
   fi
@@ -114,11 +125,13 @@ is_dangerous() {
     fi
   done < <(calls rm)
   while IFS= read -r call; do
-    # 리뷰 훅 경로를 git 호출 한 번 동안 바꾼다: git -c core.hooksPath=<경로> …
-    if printf '%s\n' "$call" | grep -qiE '(^|[[:space:]])-c[[:space:]]*["'\'']?core\.hookspath='; then
+    sub=$(git_subcommand "$call")
+    # 전역 옵션은 하위 명령 앞에만 온다. 그 앞만 본다(뒤의 검색 문구·커밋 메시지에 같은 글이 있어도 막지 않는다).
+    # 하위 명령을 알 수 없으면(?) 아래에서 명령 전체를 본다.
+    if [ "$sub" != '?' ] && overrides_hooks_path "$(git_subcommand "$call" globals)"; then
       return 0
     fi
-    case "$(git_subcommand "$call")" in
+    case "$sub" in
       push) { is_forced "$call" || forces_refspec "$call"; } && return 0 ;;
       clean) is_forced "$call" && return 0 ;;
       config) changes_hooks_path "$call" && return 0 ;;
@@ -135,6 +148,9 @@ is_dangerous() {
           return 0
         fi
         if has_word 'config' && changes_hooks_path "$COMMAND"; then
+          return 0
+        fi
+        if overrides_hooks_path "$COMMAND"; then
           return 0
         fi
         ;;

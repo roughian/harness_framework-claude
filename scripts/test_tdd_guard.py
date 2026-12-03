@@ -374,6 +374,8 @@ def test_python_implementation_with_a_test_passes(project, source, test):
 @pytest.mark.parametrize("path", [
     "pkg/test_pay.py", "pkg/pay_test.py", "pkg/conftest.py", "pkg/__init__.py", "pkg/__main__.py", "setup.py",
     "pkg/tests/helpers.py", "tests/unit/db.py",
+    # 앱 폴더에 테스트를 한 파일로 두는 배치(Django의 app/tests.py). 테스트 파일을 쓰는 것을 막으면 안 된다.
+    "app/tests.py",
 ])
 def test_python_test_and_package_files_pass(project, path):
     assert _decision(project, path) == "allow"

@@ -19,6 +19,7 @@ Exit code: 0 차단 이슈 없음 / 3 P0·P1 있음 / 1 리뷰를 돌리지 못�
 """
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -697,11 +698,30 @@ def keep_result(result: dict, range_start: str, head: str) -> None:
     """result를 head의 리뷰 결과로 보관한다. 어디서부터 본 결과인지(range_start)를 결과에 함께 남긴다.
     통과인지는 이 결과 하나로 정해진다(passing_review). 같은 커밋을 다시 리뷰하면 새 결과가 옛 결과를 대신한다.
     range_start가 비었으면(범위의 시작을 모름) 결과는 남기되 통과로는 읽히지 않는다."""
+    _drop_legacy_rows(head)
     archive_result({**result, **({"range_start": range_start} if range_start else {})}, head)
-    # 옛 코드가 남긴 통과 기록 파일. 아직 옛 코드로 도는 worktree가 이 파일을 계속 믿으므로 지운다.
-    # 파일이 없으면 그 worktree도 다시 리뷰할 뿐이다.
-    for legacy in ("passed", "passed.blocked"):
-        (RESULTS_DIR.parent / legacy).unlink(missing_ok=True)
+
+
+def _drop_legacy_rows(head: str) -> None:
+    """옛 코드의 통과 기록 파일(<공용 폴더>/passed, 줄마다 '시작 head [patch-id]')에서 head의 줄을 지운다.
+    이 코드는 그 파일을 읽지 않지만, 옛 코드로 도는 worktree와 --watch는 아직 그 줄을 믿는다. 새 결과를 보관하기 전에
+    지워야 옛 코드가 차단된 커밋이나 더 좁게 다시 리뷰한 커밋을 옛 줄로 통과시키지 않는다. 다른 커밋의 줄은 둔다:
+    통째로 지우면 돌고 있던 옛 --watch가 다른 phase의 통과를 잃는다. 옛 코드와 같은 잠금 파일을 쥐고 고친다.
+    모든 체크아웃이 이 코드로 넘어오면 이 함수는 지운다."""
+    legacy = RESULTS_DIR.parent / "passed"
+    if not legacy.exists():
+        return
+    with open(legacy.with_name("passed.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # 파일을 닫을 때 풀린다
+        try:
+            lines = legacy.read_text().splitlines()
+        except OSError:
+            return
+        kept = [line for line in lines if line.split()[1:2] != [head]]
+        if len(kept) != len(lines):
+            tmp = legacy.with_name(f"passed.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text("".join(f"{line}\n" for line in kept))
+            os.replace(tmp, legacy)
 
 
 # ---------- 실행 ----------

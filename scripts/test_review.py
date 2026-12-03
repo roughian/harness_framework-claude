@@ -1720,18 +1720,25 @@ class TestPassingReview:
         rv.keep_result(_passing(), self.BASE, HEAD_SHA)
         assert rv.is_passed(self.BASE, HEAD_SHA)
 
-    def test_keeping_a_result_removes_the_pass_files_the_older_code_left(self):
-        # 옛 코드로 도는 worktree가 이 파일을 계속 믿으므로 지운다. 파일이 없으면 그 worktree도 다시 리뷰할 뿐이다.
-        folder = rv.RESULTS_DIR.parent
-        folder.mkdir(parents=True)
-        for name in ("passed", "passed.blocked"):
-            (folder / name).write_text(f"{self.BASE} {HEAD_SHA}\n")
-        rv.keep_result(_passing(), self.BASE, HEAD_SHA)
-        assert not (folder / "passed").exists() and not (folder / "passed.blocked").exists()
+    def test_keeping_a_result_first_drops_that_commits_rows_from_the_older_codes_file(self, monkeypatch):
+        # 옛 코드로 도는 worktree·--watch는 아직 통과 기록 파일(passed)을 믿는다. 이 커밋의 새 결과를 보관하기 전에 그 커밋의
+        # 줄을 지운다: 뒤에 지우면 그 사이에 옛 코드가 차단된 커밋을 옛 줄로 통과시킨다. 다른 커밋의 줄은 둔다
+        # (통째로 지우면 돌고 있던 옛 --watch가 다른 phase의 통과를 잃는다).
+        legacy = rv.RESULTS_DIR.parent / "passed"
+        legacy.parent.mkdir(parents=True)
+        other = "c" * 40
+        legacy.write_text(f"{self.BASE} {HEAD_SHA} patchid\n{self.BASE} {other}\n{'d' * 40} {HEAD_SHA}\n")
+        seen = []
+        archive = rv.archive_result
+        monkeypatch.setattr(rv, "archive_result", lambda result, head: (seen.append(legacy.read_text()), archive(result, head)))
+        rv.keep_result({"blocking": 1, "committed_only": True}, self.BASE, HEAD_SHA)
+        assert seen == [f"{self.BASE} {other}\n"]
+        assert legacy.read_text() == f"{self.BASE} {other}\n"
 
     def test_keeping_a_result_needs_no_legacy_files(self):
         rv.keep_result(_passing(), self.BASE, HEAD_SHA)
         assert rv.is_passed(self.BASE, HEAD_SHA)
+        assert sorted(path.name for path in rv.RESULTS_DIR.parent.iterdir()) == ["results"]
 
     def test_two_reviews_of_the_same_commit_keeping_at_once_do_not_share_a_temp_file(self, monkeypatch):
         # 잠금이 없으므로 다른 worktree의 두 리뷰가 같은 커밋의 결과를 동시에 보관할 수 있다. 임시 파일이 하나뿐이면 한쪽이
