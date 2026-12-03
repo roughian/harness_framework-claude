@@ -164,19 +164,21 @@ case "$NAME" in
         ;;
     esac
 
+    # 테스트 파일 이름: test_<이름>.py, <이름>_test.py, 그리고 한 모듈의 테스트를 나눠 둔 test_<이름>_<무엇>.py.
     # 같은 폴더, 그리고 파일의 폴더에서 프로젝트 루트까지 올라가며 만나는 tests·test 폴더 아래 어디든.
     # find -name은 패턴이라 [id].py 같은 이름의 [ ] * ? 를 글자 그대로 맞추게 한다.
     PATTERN=$(printf '%s' "$BASENAME" | sed 's/[][*?\\]/\\&/g')
+    TEST_NAMES=(-name "test_${PATTERN}.py" -o -name "test_${PATTERN}_*.py" -o -name "${PATTERN}_test.py")
     DIR=$(dirname "$PROJECT_ROOT/$REL")
     TEST_FOUND=false
-    if [ -f "$DIR/test_${BASENAME}.py" ] || [ -f "$DIR/${BASENAME}_test.py" ]; then
+    if find "$DIR" -maxdepth 1 -type f \( "${TEST_NAMES[@]}" \) -print -quit 2>/dev/null | grep -q .; then
       TEST_FOUND=true
     else
       LEVEL="$DIR"
       while :; do
         for TEST_ROOT in "$LEVEL/tests" "$LEVEL/test"; do
           [ -d "$TEST_ROOT" ] || continue
-          if find "$TEST_ROOT" -type f \( -name "test_${PATTERN}.py" -o -name "${PATTERN}_test.py" \) -print -quit 2>/dev/null | grep -q .; then
+          if find "$TEST_ROOT" -type f \( "${TEST_NAMES[@]}" \) -print -quit 2>/dev/null | grep -q .; then
             TEST_FOUND=true
             break 2
           fi

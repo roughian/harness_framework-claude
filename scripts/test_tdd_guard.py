@@ -339,7 +339,7 @@ def test_cargo_toml_above_the_project_is_not_this_projects_crate(project):
 
 
 # ---------------------------------------------------------------------------
-# Python: test_<이름>.py / <이름>_test.py 가 같은 폴더나 가까운 tests·test 폴더에 있어야 한다
+# Python: test_<이름>.py / test_<이름>_*.py / <이름>_test.py 가 같은 폴더나 가까운 tests·test 폴더에 있어야 한다
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("path", ["pkg/pay.py", "scripts/review.py", "pkg/sub/deep/new.py", "tool.py"])
@@ -361,6 +361,10 @@ def test_python_implementation_without_a_test_is_denied(project, path):
     # 이 저장소의 배치: scripts/review.py 옆에 scripts/test_review.py
     ("scripts/review.py", "scripts/test_review.py"),
     ("pkg/[id].py", "pkg/test_[id].py"),
+    # 한 모듈의 테스트를 여러 파일로 나눈 이름: test_<이름>_<무엇>.py
+    ("pkg/pay.py", "pkg/test_pay_refunds.py"),
+    ("pkg/core/pay.py", "pkg/tests/unit/test_pay_refunds.py"),
+    ("pkg/[id].py", "pkg/tests/test_[id]_edge.py"),
 ])
 def test_python_implementation_with_a_test_passes(project, source, test):
     _touch(project, test)
@@ -381,7 +385,8 @@ def test_python_name_that_only_contains_test_is_implementation(project, path):
 
 
 def test_python_test_for_another_module_does_not_count(project):
-    _touch(project, "pkg/test_other.py", "tests/test_other.py", "tests/test_pay_extra.py")
+    # 이름이 이 모듈로 시작하지 않는 테스트. test_payment.py는 payment의 것이지 pay의 것이 아니다(뒤에 _가 와야 한다).
+    _touch(project, "pkg/test_other.py", "tests/test_other.py", "tests/test_payment.py", "tests/test_prepay_x.py")
     assert _decision(project, "pkg/pay.py") == "deny"
 
 
