@@ -19,3 +19,10 @@
 - 리뷰어(codex·claude)는 이 Mac의 로그인(OAuth)으로 돈다. API 키나 GitHub Actions가 필요 없다. PR 단계도 리뷰를 다시 돌리지 않는다(기록이 없는 커밋만 지금 리뷰).
 - merge를 막으려면(선택) GitHub 저장소 Settings → Branches → main 규칙 → "Require status checks to pass"에서 `AI Review`를 고른다. 이 체크는 `pr_review.py`를 한 번 실행한 뒤부터 목록에 나타난다.
 - `harness.config.json`의 `github.reviewers`(medium), `seniors`(high·critical), `notify`(critical 알림)는 사람 리뷰어의 GitHub 아이디다. 혼자 개발하면 비워 둔다(비어 있으면 아무것도 하지 않는다).
+
+## 알려진 한계
+
+2026-12-03에 리뷰가 차단 지적으로 냈고, 사람이 읽고 그대로 두기로 한 것이다. 같은 지적이 다시 나오면 이 목록을 먼저 본다. 고치려면 아래에 적은 만큼의 일이 든다.
+
+- `dangerous-cmd-guard`는 따옴표를 해석하지 않고 명령을 `; & |`에서 끊는다. 그래서 따옴표 안 경로에 `&`나 `#`이 있을 때 두 가지가 어긋난다. `#` 뒤를 주석으로 보아 그 뒤의 `core.hooksPath` 변경을 놓칠 수 있고, `&`에서 호출이 끊기면 `git log --grep` 검색어 속의 `-c core.hooksPath=`를 옵션으로 보아 막을 수 있다. 고치려면 셸 낱말을 끝까지 읽어 호출을 나누도록 가드의 바탕을 바꿔야 한다.
+- 옛 버전 코드(통과 기록 파일 `.git/harness-review/passed`를 믿는 버전)가 다른 worktree에서 함께 도는 동안의 틈. 새 코드는 결과를 보관하기 전에 그 커밋의 옛 줄을 지우지만, 지운 뒤 결과를 쓰기 전에 잠금이 풀리고, 막힌 변경의 patch-id를 옛 막힌 목록에 적지 않으며, 옛 파일을 읽지 못해도 넘어간다. 옛 코드와 새 코드가 같은 커밋(또는 그것을 rebase한 커밋)을 같은 때에 다룰 때만 생기고, 모든 worktree가 새 코드를 받으면 없어진다. 프레임워크를 받은 저장소에서는 돌고 있던 `--watch`를 다시 띄우고, 그 전에 만든 phase worktree는 새 코드를 merge한 뒤 push한다.
