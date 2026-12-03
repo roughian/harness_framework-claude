@@ -89,6 +89,34 @@ def _decision(command):
     "x=`git push -f`",
     'sh -c "rm -r -f build"',
     "psql -c 'DROP TABLE users'",
+    # 리뷰 훅 경로 바꾸기(core.hooksPath): pre-push 리뷰 훅을 꺼 버린다. --no-verify와 같은 우회다. 키는 대소문자를 가리지 않는다.
+    "git -c core.hooksPath=/dev/null push fork main",
+    "git -c core.hookspath=x commit -m x",
+    "git -C ../wt-a -c core.hooksPath=/tmp/h push fork main",
+    "git config core.hooksPath /dev/null",
+    "git config --global core.hooksPath x",
+    "git config --local core.hooksPath x",
+    "git config core.hookspath x",
+    "git config --unset core.hooksPath",
+    "git config --global --unset core.hooksPath",
+    "git config set core.hooksPath x",
+    "git config unset core.hooksPath",
+    'git -C "/Volumes/my repo" config core.hooksPath x',
+    'bash -c "git config core.hooksPath x"',
+    "cd x && git config core.hooksPath y",
+    # `+`로 시작하는 refspec은 강제 push다
+    "git push origin +main",
+    'git push origin "+HEAD:main"',
+    "git push origin '+a:b'",
+    "git -C ../x push fork +a:b",
+    "git push fork main +feat:feat",
+    "git push -u fork +main",
+    # 줄 잇기(역슬래시+줄바꿈)로 나눠 적어도 같은 명령이다
+    "git push \\\n  --force fork main",
+    "rm -r \\\n -f build",
+    "git push --no\\\n-verify fork main",
+    "git config core.hooks\\\nPath x",
+    "git push origin \\\n  +main",
 ])
 def test_dangerous_commands_are_denied(command):
     assert _decision(command) == "deny"
@@ -134,9 +162,37 @@ def test_dangerous_commands_are_denied(command):
     "rm -r build && rm -f build.log",
     "rm -f a.txt; ls -R src",
     "npm run confirm -- -rf",
+    # hooksPath를 읽는 것, git 밖에서 그 낱말을 쓰는 것은 막지 않는다
+    "git config --get core.hooksPath",
+    "git config get core.hooksPath",
+    "git config --list",
+    "git config --global --get core.hooksPath",
+    "git config user.name x",
+    "grep -rn hooksPath scripts",
+    "scripts/install_git_hooks.sh",
+    'git commit -m "docs: core.hooksPath is read by the install script"',
+    # 일반 push와, 이름 안에 +가 든 것은 강제가 아니다
+    "git push origin main",
+    "git push -u origin feat-x",
+    "git push origin feature+fix",
+    "git push origin HEAD:feature+fix",
+    'git commit -m "a + b"',
+    'git commit -m "+1 for this"',
+    "git -C ../x push fork main",
+    # 줄 잇기로 나눈 평범한 명령
+    "git push \\\n  fork main",
+    "rm -r \\\n build",
 ])
 def test_normal_commands_pass(command):
     assert _decision(command) == "allow"
+
+
+@pytest.mark.parametrize("command", ["git config core.hooksPath x", "git push origin +main"])
+def test_denial_names_the_hooks_path_and_plus_refspec_rules(command):
+    r = subprocess.run([str(HOOK)], input=json.dumps({"tool_input": {"command": command}}),
+                       capture_output=True, text=True)
+    reason = json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "core.hooksPath" in reason and "`+`로 시작하는 강제 push" in reason
 
 
 def test_guard_blocks_when_jq_is_missing(tmp_path):

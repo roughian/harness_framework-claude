@@ -1,9 +1,11 @@
 #!/bin/bash
 # Dangerous Command Guard — PreToolUse[Bash]
 # 되돌릴 수 없는 명령과 리뷰 건너뛰기를 막는다.
-#   - rm에 재귀와 강제 옵션이 함께 있을 때, git push 강제, git reset --hard, git clean 강제, DROP TABLE
-#   - git --no-verify, HARNESS_SKIP_GIT_REVIEW= (리뷰 훅 건너뛰기. 받아들이지 않을 지적은 사람이 자기 터미널에서 정한다)
+#   - rm에 재귀와 강제 옵션이 함께 있을 때, git push 강제(--force, -f, `+`로 시작하는 refspec), git reset --hard, git clean 강제, DROP TABLE
+#   - git --no-verify, HARNESS_SKIP_GIT_REVIEW=, 리뷰 훅 경로 바꾸기(git -c core.hooksPath=…, git config로 core.hooksPath 설정·삭제)
+#     (리뷰 훅 건너뛰기. 받아들이지 않을 지적은 사람이 자기 터미널에서 정한다. core.hooksPath를 읽는 것은 막지 않는다)
 # 한 가지 철자가 아니라 옵션의 뜻으로 판정한다(-rf, -fr, -r -f, -Rf, --recursive --force는 같은 명령이다).
+# 줄 잇기(역슬래시+줄바꿈)는 먼저 이어 붙인 뒤 판정한다.
 # 따옴표는 해석하지 않으므로 문자열 안의 명령도 막는다(bash -c, xargs, find -exec를 놓치지 않기 위해서다).
 # 따옴표를 보는 곳은 git의 하위 명령을 찾을 때뿐이다(git_subcommand): 전역 옵션의 인자가 어디서 끝나는지 알아야 한다.
 # 로컬 게이트는 실수 방지용이다. 셸을 가진 행위자의 의도적 우회는 막지 않는다(AI Review 상태 체크는 표시용).
@@ -19,6 +21,9 @@ COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty')
 if [ -z "$COMMAND" ]; then
   exit 0
 fi
+
+# 줄 잇기를 이어 붙인다: `git push \<줄바꿈> --force`도 같은 명령이다.
+COMMAND=${COMMAND//$'\\\n'/}
 
 # calls <이름>: 그 명령을 부르는 자리마다, 이름부터 그 명령이 끝나는 곳(; & | 줄바꿈)까지를 한 줄씩 낸다.
 # 이름 앞이 글자·숫자·_ . - 이면 다른 낱말의 끝이다(confirm, x.rm, my-rm). /bin/rm 같은 경로 호출은 같은 명령이므로 / 는 거르지 않는다.
@@ -78,6 +83,24 @@ has_word() {
   printf '%s\n' "$COMMAND" | grep -qE "(^|[^[:alnum:]_./-])($1)([^[:alnum:]_./-]|\$)"
 }
 
+# changes_hooks_path <git config 호출부>: core.hooksPath를 설정하거나 지우는가. 읽기(--get, get, --list)는 아니다.
+# 키는 대소문자를 가리지 않는다. 값이 따라오지 않는 `git config core.hooksPath`는 읽기다.
+changes_hooks_path() {
+  local key='(^|[[:space:]"'\''])core\.hookspath([[:space:]"'\'']|$)'
+  printf '%s\n' "$1" | grep -qiE "$key" || return 1
+  if options "$1" | grep -qxE -e '--(get|get-all|get-regexp|list)|-l'; then
+    return 1
+  fi
+  printf '%s\n' "$1" | grep -qE '[[:space:]](set|unset)[[:space:]]' && return 0
+  options "$1" | grep -qxE -e '--(unset|unset-all|replace-all|add)' && return 0
+  printf '%s\n' "$1" | grep -qiE "core\.hookspath[\"']?[[:space:]]+[^[:space:]]"
+}
+
+# forces_refspec <git push 호출부>: `+`로 시작하는 refspec이 있는가(+main, "+HEAD:main"). 이름 안의 +(feature+fix)는 아니다.
+forces_refspec() {
+  printf '%s\n' "$1" | grep -qE "(^|[[:space:]])[\"']?\\+[^[:space:]]"
+}
+
 is_dangerous() {
   local call
   if printf '%s\n' "$COMMAND" | grep -qE 'DROP[[:space:]]+TABLE|git[[:space:]].*--no-verify|HARNESS_SKIP_GIT_REVIEW='; then
@@ -89,8 +112,14 @@ is_dangerous() {
     fi
   done < <(calls rm)
   while IFS= read -r call; do
+    # 리뷰 훅 경로를 git 호출 한 번 동안 바꾼다: git -c core.hooksPath=<경로> …
+    if printf '%s\n' "$call" | grep -qiE '(^|[[:space:]])-c[[:space:]]*["'\'']?core\.hookspath='; then
+      return 0
+    fi
     case "$(git_subcommand "$call")" in
-      push|clean) is_forced "$call" && return 0 ;;
+      push) { is_forced "$call" || forces_refspec "$call"; } && return 0 ;;
+      clean) is_forced "$call" && return 0 ;;
+      config) changes_hooks_path "$call" && return 0 ;;
       reset) options "$call" | grep -qx -e '--hard' && return 0 ;;
       '?')
         # 하위 명령을 알 수 없다. 통과시키지 않고 명령 전체에서 찾는다(다른 명령의 옵션에 걸릴 수 있어도 놓치는 것보다 낫다).
@@ -112,7 +141,7 @@ if is_dangerous; then
   "hookSpecificOutput": {
     "hookEventName": "PreToolUse",
     "permissionDecision": "deny",
-    "permissionDecisionReason": "위험한 명령어가 감지되었습니다. 재귀 강제 삭제(rm -rf와 그 변형), git push 강제, git reset --hard, git clean 강제, DROP TABLE, 리뷰 훅 건너뛰기(git --no-verify, HARNESS_SKIP_GIT_REVIEW=)는 실행할 수 없습니다."
+    "permissionDecisionReason": "위험한 명령어가 감지되었습니다. 재귀 강제 삭제(rm -rf와 그 변형), git push 강제(--force, -f, `+`로 시작하는 강제 push), git reset --hard, git clean 강제, DROP TABLE, 리뷰 훅 건너뛰기(git --no-verify, HARNESS_SKIP_GIT_REVIEW=), 리뷰 훅 경로 바꾸기(core.hooksPath)는 실행할 수 없습니다."
   }
 }
 EOF
