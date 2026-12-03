@@ -6,6 +6,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -1731,6 +1732,34 @@ class TestPassingReview:
     def test_keeping_a_result_needs_no_legacy_files(self):
         rv.keep_result(_passing(), self.BASE, HEAD_SHA)
         assert rv.is_passed(self.BASE, HEAD_SHA)
+
+    def test_two_reviews_of_the_same_commit_keeping_at_once_do_not_share_a_temp_file(self, monkeypatch):
+        # 잠금이 없으므로 다른 worktree의 두 리뷰가 같은 커밋의 결과를 동시에 보관할 수 있다. 임시 파일이 하나뿐이면 한쪽이
+        # 다른 쪽의 내용을 내보내거나, 둘째 os.replace가 이미 옮겨진 파일을 찾지 못해 예외로 끝난다.
+        barrier, errors = threading.Barrier(2, timeout=5), []
+        replace = os.replace
+
+        def replace_together(src, dst):
+            barrier.wait()   # 둘 다 임시 파일을 쓴 뒤에, 같이 바꿔치기한다
+            replace(src, dst)
+
+        monkeypatch.setattr(rv.os, "replace", replace_together)
+
+        def keep(result):
+            try:
+                rv.keep_result(result, self.BASE, HEAD_SHA)
+            except Exception as err:   # noqa: BLE001
+                errors.append(err)
+
+        results = [_passing(risk={"level": "low", "score": n}) for n in (1, 2)]
+        threads = [threading.Thread(target=keep, args=(r,)) for r in results]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == []
+        assert rv.load_result(HEAD_SHA) in [{**r, "range_start": self.BASE} for r in results]
+        assert [p.name for p in rv.RESULTS_DIR.iterdir()] == [f"{HEAD_SHA}.json"]
 
 
 class TestPassAfterRewrite:

@@ -907,8 +907,11 @@ class StepExecutor:
         """리뷰를 한 번 돌려 (결과, 그 실행이 쓴 비용)을 돌려준다. 리뷰어가 모두 실패하면 결과는 None이다.
         그때도 실패한 리뷰어가 쓴 비용은 돌려준다(결과가 없어도 쓴 것은 쓴 것이다)."""
         print("\n  ▶ " + ("검증 리뷰(수정분만) 실행 중 ..." if previous else "리뷰 실행 중 ..."))
+        # 커밋을 준다: 이 게이트는 커밋된 것을 리뷰한다(step과 수정 세션은 실행기가 리뷰 전에 커밋해 둔다). 주지 않으면
+        # run_review는 작업 폴더를 보고, AC 실행이 남긴 파일 하나로 '커밋되지 않은 변경을 본 리뷰'가 되어 통과가 남지 않는다.
+        head = self._run_git("rev-parse", "HEAD").stdout.strip()
         try:
-            result = review.run_review(self._base_branch, out, config=self._config, previous=previous)
+            result = review.run_review(self._base_branch, out, config=self._config, previous=previous, head=head)
         except review.ReviewError as err:
             print(f"  ✗ {err}")
             return None, self._review_cost({"usage": err.usage})
@@ -1022,25 +1025,23 @@ class StepExecutor:
         self._write_json(self._index_file, index)
         self._update_top_index("blocked")
         self._record_progress("blocked", reason)
-        # 막힌 채 기록 파일을 고쳐 둔 채로 두면, 다시 실행한 검증 리뷰가 커밋되지 않은 변경을 보게 되고 그 통과는 남지 않아
-        # 전체 리뷰를 한 번 더 돌아야 한다.
-        self._commit_records()
         print(f"\n  ⏸ Phase blocked: {reason}")
         print("  해결 후 다시 실행하면 리뷰부터 재개한다.")
         sys.exit(2)
 
-    def _commit_records(self) -> None:
-        """이 실행기 자신의 기록 파일(phase·전체 index.json, review.json)에 변경이 있으면 그 파일만 커밋한다.
-        git add -A는 쓰지 않는다: 그 밖의 변경은 사람의 작업일 수 있다."""
+    def _commit_records(self, message: str) -> bool:
+        """이 실행기 자신의 기록 파일(phase·전체 index.json, review.json)에 변경이 있으면 그 파일만 message로 커밋한다.
+        했으면 True. git add -A는 쓰지 않는다: 그 밖의 변경은 사람의 작업일 수 있고, 리뷰가 보지 않은 파일이
+        통과가 남는 커밋에 실리면 안 된다."""
         records = [self._index_file, self._top_index_file, self._phase_dir / "review.json"]
         rel = [os.path.relpath(path, self._root) for path in records if path.exists()]
         # git이 무시하는 파일(review.json 등)은 status에 나오지 않는다. add에 넘기면 add 전체가 실패하므로 변경으로 나온 것만 넘긴다.
         status = self._run_git("--literal-pathspecs", "status", "--porcelain", "-z", "--untracked-files=all", "--", *rel)
         changed = [entry[3:] for entry in status.stdout.split("\0") if entry]
         if not changed:
-            return
+            return False
         self._run_git("add", "--", *changed)
-        self._run_git("commit", "-m", f"chore({self._phase_name}): keep phase records", "--", *changed)
+        return self._run_git("commit", "-m", message, "--", *changed).returncode == 0
 
     def _unresolved_review(self, out: Path) -> Optional[dict]:
         """blocked 뒤 재실행이면 지난 리뷰 결과. 전체를 다시 보지 않고 그 지적만 검증한다.
@@ -1103,17 +1104,15 @@ class StepExecutor:
         is_resumed = previous is not None or "blocked_reason" in index or bool(self._unfinished_fix_session())
         cost = index.get(self.REVIEW_COST_KEY, 0) if is_resumed else 0
         if is_resumed:
-            # 이전 코드가 막은 phase는 기록 파일을 고친 채 남아 있다. 그것은 커밋하고, 그 밖의 변경이 남으면 리뷰하지 않는다:
-            # 커밋되지 않은 변경을 본 리뷰는 통과로 남지 않아, 돌고 나서야 그것을 알게 된다.
-            # 남은 변경은 고정 AC를 돌리기 전에 적어 둔다. AC 실행이 남긴 파일까지 세면 다시 실행할 때마다 여기서 막힌다.
-            self._commit_records()
-            dirty = [entry[3:] for entry in self._run_git("status", "--porcelain").stdout.splitlines()]
-            # 고정 AC 경로의 변경은 이 확인이 먼저, 자기 사유로 막는다.
+            # 리뷰는 커밋만 본다. 커밋되지 않은 변경은 리뷰에 들어가지 않으니, 고친 것이면 사람이 알아야 한다.
+            # 고정 AC를 돌리기 전에 적어 둔다: AC 실행이 남긴 파일은 사람의 변경이 아니다.
+            changed = [entry[3:] for entry in self._run_git("status", "--porcelain", "--", ".", ":(exclude)phases")
+                       .stdout.splitlines()]
             self._check_fixed_ac_on_rerun()
-            if dirty:
-                shown = ", ".join(dirty[:5]) + (" 외" if len(dirty) > 5 else "")
-                self._block_phase(f"review: 다시 실행했지만 커밋되지 않은 변경이 있다({shown}). 커밋한 뒤 다시 실행한다. "
-                                  "커밋되지 않은 변경을 본 리뷰는 통과로 남지 않는다")
+            if changed:
+                shown = ", ".join(changed[:5]) + (" 외" if len(changed) > 5 else "")
+                print("  ! 커밋되지 않은 변경은 리뷰에 들어가지 않습니다(리뷰는 커밋만 봅니다). "
+                      f"고친 것이면 커밋한 뒤 다시 실행하세요: {shown}")
         result, spent = self._run_review(out, previous=previous)
         cost = self._save_review_cost(cost + spent)
         while result and result["blocking"] and rounds < self.MAX_REVIEW_FIX_ROUNDS:
@@ -1180,12 +1179,10 @@ class StepExecutor:
             kept_base.unlink(missing_ok=True)
         self._update_top_index("completed")
 
-        self._run_git("add", "-A")
-        if self._run_git("diff", "--cached", "--quiet").returncode != 0:
-            msg = f"chore({self._phase_name}): mark phase completed"
-            r = self._run_git("commit", "-m", msg)
-            if r.returncode == 0:
-                print(f"  ✓ {msg}")
+        # 기록 파일만 커밋한다. 리뷰가 보지 않은 변경(사람의 작업, AC가 남긴 파일)이 통과가 남는 커밋에 실리면 안 된다.
+        msg = f"chore({self._phase_name}): mark phase completed"
+        if self._commit_records(msg):
+            print(f"  ✓ {msg}")
         self._record_progress("completed")
         # 리뷰는 차단 0건으로 끝났지만 통과로 남길 수 없는 경우. 이때는 push도 하지 않는다.
         is_pass_withheld = False
@@ -1195,18 +1192,14 @@ class StepExecutor:
             # 움직였을 때 리뷰가 보지 않은 범위가 통과로 남을 수 있다(그 커밋을 남기지 않은 옛 결과만 이름으로 구한다).
             head = self._run_git("rev-parse", "HEAD").stdout.strip()
             base = review_result.get("base_commit") or self._base_branch
-            # 이 리뷰는 작업 폴더를 기준 커밋과 견준 것이다(git diff <기준>). 기준이 이 브랜치의 조상일 때만 '기준..HEAD'
-            # 범위의 리뷰다. 조상이 아니면(기준 브랜치가 따로 나아갔다) 무엇을 봤는지 범위로 말할 수 없어 통과로 남기지 않는다.
+            # 커밋을 준 리뷰는 `기준...head`, 둘이 갈라진 곳부터를 본다. 기준 브랜치가 따로 나아가 기준이 이 브랜치의 조상이
+            # 아니어도 범위는 정해져 있다.
             if review_result.get("committed_only") is not True:
-                # 검증 리뷰는 수정분만 본다. 첫 리뷰가 커밋되지 않은 변경을 본 사슬이면 커밋 전체를 본 리뷰가 없다.
+                # 검증 리뷰는 수정분만 본다. 첫 리뷰가 작업 폴더를 보다가 커밋되지 않은 변경을 본 사슬(옛 실행의 결과)이면
+                # 커밋 전체를 본 리뷰가 없다.
                 is_pass_withheld = True
                 print("  ! 이 리뷰는 커밋되지 않은 변경을 본 리뷰에서 이어진 것이라 통과 기록을 남기지 않습니다. "
-                      "작업 폴더에 커밋되지 않은 변경이 없는 상태에서 이 phase를 다시 실행해 커밋 전체를 리뷰해야 통과로 남습니다"
-                      "(--watch는 이 phase를 합치지 않습니다).")
-            elif self._run_git("merge-base", "--is-ancestor", base, head).returncode != 0:
-                is_pass_withheld = True
-                print("  ! 리뷰 기준이 이 브랜치의 조상이 아니어서 통과 기록을 남기지 않습니다. "
-                      "기준 브랜치를 이 브랜치에 합친 뒤 다시 리뷰해야 통과로 남습니다(--watch는 이 phase를 합치지 않습니다).")
+                      "이 phase를 다시 실행해 커밋 전체를 리뷰해야 통과로 남습니다(--watch는 이 phase를 합치지 않습니다).")
             else:
                 # 통과는 이 커밋의 보관된 결과가 말한다(review.passing_review). 리뷰가 본 범위의 시작과 함께 보관한다.
                 review.keep_result(review_result, self._run_git("merge-base", base, head).stdout.strip(), head)

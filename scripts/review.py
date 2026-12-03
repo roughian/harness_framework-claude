@@ -637,10 +637,17 @@ def _clock() -> float:
 
 def _write_json_atomic(path: Path, data: dict):
     # 리캡이 쓰는 도중의 파일을 읽지 않도록 임시 파일에 쓰고 바꿔치기한다.
+    # 임시 파일은 쓸 때마다 새로 만든다. 같은 이름을 쓰면 같은 커밋의 결과를 동시에 보관하는 두 리뷰(다른 worktree)가
+    # 서로의 내용을 내보내거나, 둘째 바꿔치기가 이미 옮겨진 파일을 찾지 못해 예외로 끝난다.
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2, ensure_ascii=False))
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def write_status(status: dict):
