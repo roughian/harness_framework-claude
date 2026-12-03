@@ -612,11 +612,10 @@ PASSED = {"risk_score": 10, "risk_level": "low", "blocking": 0, "rounds": 0}
 
 @pytest.fixture
 def pipeline(tmp_path, monkeypatch):
-    """phase a·b는 독립이고 c는 a를 기다린다. phases/가 커밋된 저장소. 리뷰 통과 기록도 이 저장소의 것을 쓴다."""
+    """phase a·b는 독립이고 c는 a를 기다린다. phases/가 커밋된 저장소. 리뷰 결과도 이 저장소의 것을 쓴다."""
     root = tmp_path / "repo"
     root.mkdir()
     monkeypatch.setattr(rp.review, "ROOT", root)
-    monkeypatch.setattr(rp.review, "PASSED_FILE", root / ".git" / "harness-review" / "passed")
     monkeypatch.setattr(rp.review, "RESULTS_DIR", root / ".git" / "harness-review" / "results")
     _git(root, "init", "-q")
     _git(root, "config", "user.name", "t")
@@ -643,8 +642,8 @@ def _start_work(root, name, files=None):
 
 
 def _settle(root, name, status="completed", review=PASSED, recorded=None, archived=True):
-    """execute.py가 phase를 마무리한 것처럼 상태를 적고 커밋한다. 리뷰 게이트를 통과했으면 그 끝 커밋을 통과 기록에 남기고
-    리뷰 결과를 보관한다(recorded·archived로 따로 정할 수 있다)."""
+    """execute.py가 phase를 마무리한 것처럼 상태를 적고 커밋한다. 리뷰 게이트를 통과했으면 그 끝 커밋의 리뷰 결과를
+    보관한다(recorded·archived로 따로 정할 수 있다. archived=False면 아무것도 남기지 않는다)."""
     wt = root.parent / f"wt-{name}"
     top = json.loads((wt / "phases" / "index.json").read_text())
     for entry in top["phases"]:
@@ -659,16 +658,15 @@ def _settle(root, name, status="completed", review=PASSED, recorded=None, archiv
     if is_passed if recorded is None else recorded:
         head = _git(wt, "rev-parse", "HEAD").strip()
         start = _git(root, "merge-base", "HEAD", head).strip()
-        rp.review.record_passed(start, head)
         if archived:
-            rp.review.archive_result(_kept_review(start, head, review["risk_level"], review["risk_score"]), head)
+            rp.review.keep_result(_kept_review(start, head, review["risk_level"], review["risk_score"]), start, head)
     return wt
 
 
 def _kept_review(base, head, level="low", score=10, blocking=0):
     """리뷰가 커밋의 결과로 보관하는 것(review.run_review). 어느 커밋을 기준으로 본 결과인지가 함께 남는다."""
     return {"base": base, "base_commit": base, "head": head, "blocking": blocking, "committed_only": True,
-            "risk": {"level": level, "score": score}}
+            "range_start": base, "risk": {"level": level, "score": score}}
 
 
 def _statuses(root):
@@ -732,8 +730,8 @@ class TestMergePhase:
         assert not (pipeline / "src" / "a.txt").exists()
 
     def test_index_that_only_says_it_passed_is_not_enough(self, pipeline):
-        # worktree 안의 index.json은 그 phase의 worker가 고칠 수 있는 파일이다. 합치는 근거는 리뷰 게이트가
-        # 작업 폴더 밖(.git)에 남긴 통과 기록이다.
+        # worktree 안의 index.json은 그 phase의 worker가 고칠 수 있는 파일이다. 합치는 근거는 리뷰가
+        # 작업 폴더 밖(.git)에 남긴 그 커밋의 리뷰 결과다.
         _start_work(pipeline, "a")
         wt = _settle(pipeline, "a", review=PASSED, recorded=False)
         assert "리뷰" in rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
@@ -907,23 +905,36 @@ class TestMergePhase:
         assert merged or ("위험도" in error and level in error)
 
     def test_passed_phase_without_a_kept_review_result_is_left_for_a_person(self, pipeline):
-        # 위험도를 알 수 없으면 합치지 않는다. worktree의 index.json에 적힌 값은 그 phase의 worker가 고칠 수 있다.
+        # 통과는 보관된 리뷰 결과가 말한다. 결과가 없으면 위험도도 범위도 알 수 없어 합치지 않는다.
+        # worktree의 index.json에 적힌 값은 그 phase의 worker가 고칠 수 있다.
         _start_work(pipeline, "a")
         wt = _settle(pipeline, "a", archived=False)
-        assert "위험도" in rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        assert rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline)).startswith("리뷰를 통과한 기록이 없다(")
+        assert not (pipeline / "src" / "a.txt").exists()
 
     @pytest.mark.parametrize("latest", [
-        {"blocking": 1, "risk": {"level": "medium", "score": 20}},
-        {"risk": {"level": "medium", "score": 20}},   # 차단 건수가 없는 결과로는 통과인지 알 수 없다
+        {"blocking": 1, "committed_only": True, "risk": {"level": "medium", "score": 20}},
+        {"committed_only": True, "risk": {"level": "medium", "score": 20}},   # 차단 건수가 없다
+        {"blocking": 0, "risk": {"level": "low", "score": 2}},   # 커밋만 봤다고 말하지 않는다
+        {"blocking": 0, "committed_only": False, "risk": {"level": "low", "score": 2}},
     ])
-    def test_commit_whose_latest_review_did_not_pass_is_not_merged_on_an_older_pass(self, pipeline, latest):
-        # 같은 커밋을 다시 리뷰해 차단으로 끝나도 예전 통과 기록은 남는다. 통과 여부는 기록에서, 위험도는 최신 결과에서
-        # 따로 읽으면 차단 지적이 남은 커밋이 "통과했고 위험도 medium"으로 보여 사람 없이 합쳐진다.
+    def test_commit_whose_kept_result_does_not_pass_is_left_for_a_person(self, pipeline, latest):
+        # 같은 커밋을 다시 리뷰해 차단으로 끝나면 그 결과가 전의 통과를 대신한다. 통과인지와 위험도를 다른 곳에서 읽으면
+        # 차단 지적이 남은 커밋이 "통과했고 위험도 medium"으로 보여 사람 없이 합쳐진다. 커밋되지 않은 변경을 본 리뷰도 마찬가지다.
         _start_work(pipeline, "a")
         wt = _settle(pipeline, "a")
-        rp.review.archive_result(latest, _git(wt, "rev-parse", "HEAD").strip())
-        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
-        assert error and "차단" in error
+        head = _git(wt, "rev-parse", "HEAD").strip()
+        start = _git(pipeline, "merge-base", "HEAD", head).strip()
+        rp.review.archive_result({**latest, "range_start": start}, head)
+        assert rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline)).startswith("리뷰를 통과한 기록이 없다(")
+        assert not (pipeline / "src" / "a.txt").exists()
+
+    def test_critical_result_is_refused_by_the_risk_check(self, pipeline):
+        # 통과한 결과라도 위험도는 같은 결과에서 읽는다. critical은 상한을 어떻게 두어도 사람이 본다.
+        _start_work(pipeline, "a")
+        wt = _settle(pipeline, "a", review={**PASSED, "risk_level": "critical", "risk_score": 80})
+        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline), "high")
+        assert "위험도 critical" in error and not error.startswith("리뷰를 통과한 기록이 없다(")
         assert not (pipeline / "src" / "a.txt").exists()
 
     @staticmethod
@@ -936,82 +947,33 @@ class TestMergePhase:
         _settle(root, "a", review=review)
         return wt, middle, _git(wt, "rev-parse", "HEAD").strip()
 
-    def test_review_of_a_narrower_range_does_not_stand_in_for_the_review_of_the_phase(self, pipeline):
-        # 같은 커밋을 더 좁은 범위로 다시 리뷰하면 그 결과가 보관본을 덮는다. 통과 기록은 phase 전체의 것이 남아 있으므로,
-        # 범위를 보지 않고 위험도를 읽으면 전체 리뷰가 critical이던 phase가 뒤쪽 커밋만 본 low 결과로 사람 없이 합쳐진다.
+    @pytest.mark.parametrize("kept", [
+        lambda middle, head: _kept_review(middle, head, "low", 5),                   # 합치려는 범위보다 좁게 본 리뷰
+        lambda middle, head: _kept_review(middle, head, "low", 5, blocking=2),       # 좁은 범위라도 차단이 남았다
+        lambda middle, head: {k: v for k, v in _kept_review(middle, head).items() if k != "range_start"},   # 어디서부터인지 모른다
+        lambda middle, head: _kept_review("0" * 40, head),                           # 이 저장소에 없는 커밋부터 봤다
+    ], ids=["narrower-range", "blocked-latest", "no-range-start", "range-start-not-in-the-repo"])
+    def test_review_that_did_not_see_the_whole_phase_is_left_for_a_person(self, pipeline, kept):
+        # 같은 커밋을 더 좁은 범위로 다시 리뷰하면 그 결과가 phase 전체를 본 결과를 대신한다. 전체 리뷰가 critical이던 phase가
+        # 뒤쪽 커밋만 본 low 결과로 사람 없이 합쳐지면 안 된다. 어느 결과든 통과의 조건은 하나다(review.passing_review).
         wt, middle, head = self._two_commit_phase(pipeline, {**PASSED, "risk_level": "critical", "risk_score": 80})
         target = rp.current_branch(pipeline)
         assert "위험도 critical" in rp.merge_phase(pipeline, "a", wt, target)
-        rp.review.record_passed(middle, head)
-        rp.review.archive_result(_kept_review(middle, head, "low", 5), head)
-        error = rp.merge_phase(pipeline, "a", wt, target)
-        assert error and "범위" in error and f"{head}.json" in error
+        rp.review.archive_result(kept(middle, head), head)
+        assert rp.merge_phase(pipeline, "a", wt, target).startswith("리뷰를 통과한 기록이 없다(")
         assert not (pipeline / "src" / "a.txt").exists()
 
-    def test_review_against_a_base_that_split_off_does_not_vouch_for_the_phase(self, pipeline):
-        # 기준이 이 phase의 조상이 아닌 리뷰(작업 트리를 다른 가지의 커밋과 견줬다)는 그 기준의 '내용'과의 차이만 봤다.
-        # 같은 변경이 양쪽에 있으면 빈 diff로 low가 나온다. 둘이 갈라진 곳부터 봤다고 치면 그 low가 phase 전체의 것이 된다.
-        wt, _, head = self._two_commit_phase(pipeline, {**PASSED, "risk_level": "critical", "risk_score": 80})
-        target = rp.current_branch(pipeline)
-        _git(pipeline, "branch", "sibling", target)
-        other = pipeline.parent / "wt-sibling"
-        _git(pipeline, "worktree", "add", "-q", str(other), "sibling")
-        (other / "src").mkdir(exist_ok=True)
-        (other / "src" / "a.txt").write_text((wt / "src" / "a.txt").read_text())   # 같은 변경을 담은 다른 가지
-        _git(other, "add", "-A")
-        _git(other, "commit", "-q", "-m", "the same change on another branch")
-        sibling = _git(other, "rev-parse", "HEAD").strip()
-        rp.review.archive_result({"base": sibling, "base_commit": sibling, "head": head, "blocking": 0, "committed_only": True,
-                                  "risk": {"level": "low", "score": 2}}, head)
-        error = rp.merge_phase(pipeline, "a", wt, target)
-        assert error and "범위" in error
-        assert not (pipeline / "src" / "a.txt").exists()
-
-    def test_result_is_read_by_the_start_it_recorded(self, pipeline):
-        # 리뷰가 어디서부터 봤는지를 결과에 남긴다(range_start). 그 값이 합치려는 범위를 덮을 때만 그 결과를 쓴다.
-        wt, middle, head = self._two_commit_phase(pipeline)
-        target = rp.current_branch(pipeline)
-        start = _git(pipeline, "merge-base", target, head).strip()
-        rp.review.archive_result({"base": "main", "head": head, "blocking": 0, "committed_only": True, "range_start": middle,
-                                  "risk": {"level": "low", "score": 2}}, head)
-        assert "범위" in rp.merge_phase(pipeline, "a", wt, target)
-        rp.review.archive_result({"base": "main", "head": head, "blocking": 0, "committed_only": True, "range_start": start,
-                                  "risk": {"level": "low", "score": 2}}, head)
-        assert rp.merge_phase(pipeline, "a", wt, target) is None
-
-    def test_review_that_does_not_say_which_commit_it_started_from_is_left_for_a_person(self, pipeline):
-        # 브랜치 이름만 남은 결과는 그때 어디서부터 봤는지 말해 주지 못한다(브랜치는 그 뒤에 움직인다).
-        wt, _, head = self._two_commit_phase(pipeline)
-        rp.review.archive_result({"base": rp.current_branch(pipeline), "head": head, "blocking": 0, "committed_only": True,
-                                  "risk": {"level": "low", "score": 5}}, head)
-        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
-        assert error and "범위" in error and f"{head}.json" in error
-        assert not (pipeline / "src" / "a.txt").exists()
-
-    def test_review_based_on_a_commit_this_repository_does_not_have_is_left_for_a_person(self, pipeline):
-        wt, _, head = self._two_commit_phase(pipeline)
-        rp.review.archive_result(_kept_review("0" * 40, head), head)
-        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
-        assert error and "범위" in error and f"{head}.json" in error
-        assert not (pipeline / "src" / "a.txt").exists()
-
-    def test_commit_with_no_history_in_common_with_the_target_is_not_merged(self, pipeline, monkeypatch):
-        # 통과 기록을 확인한 뒤에 합치려는 범위의 시작을 다시 구한다. 그것을 구하지 못하면 무엇을 합치는지 모르는 것이다.
-        _start_work(pipeline, "a")
-        wt = _settle(pipeline, "a")
+    def test_commit_with_no_history_in_common_with_the_target_is_not_merged(self, pipeline):
+        # 합치려는 범위의 시작을 구하지 못하면 무엇을 합치는지 모르는 것이다.
         empty_tree = _git(pipeline, "hash-object", "-t", "tree", "-w", "/dev/null").strip()
         stray = _git(pipeline, "commit-tree", empty_tree, "-m", "unrelated").strip()
-        monkeypatch.setattr(rp, "reviewed_tip", lambda root, name, target: stray)
-        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
+        _git(pipeline, "branch", "feat-x", stray)
+        error = rp.merge_phase(pipeline, "x", pipeline.parent / "wt-x", rp.current_branch(pipeline))
         assert error and "갈라진 커밋" in error
-        assert not (pipeline / "src" / "a.txt").exists()
 
-    def test_older_result_whose_base_is_a_commit_is_still_read(self, pipeline):
-        # 기준 커밋을 따로 남기기 전의 결과다. worktree로 띄운 phase는 base가 시작 커밋의 해시라 범위를 알 수 있다.
-        wt, _, head = self._two_commit_phase(pipeline)
-        start = _git(pipeline, "rev-parse", "HEAD").strip()
-        rp.review.archive_result({"base": start, "head": head, "blocking": 0, "committed_only": True, "risk": {"level": "low", "score": 5}}, head)
-        assert rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline)) is None
+    def test_phase_without_a_branch_is_left_for_a_person(self, pipeline):
+        error = rp.merge_phase(pipeline, "x", pipeline.parent / "wt-x", rp.current_branch(pipeline))
+        assert error.startswith("리뷰를 통과한 기록이 없다(")
 
     def test_review_of_a_wider_range_covers_the_phase(self, pipeline):
         # 합치려는 범위보다 앞에서부터 본 리뷰는 그 범위를 모두 봤다.
@@ -1039,13 +1001,6 @@ class TestMergePhase:
         error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
         assert error and "범위" in error and "limits.txt" in error and f"{head}.json" in error
         assert (pipeline / "limits.txt").read_text() == "max = 3\n" and not (pipeline / "src" / "a.txt").exists()
-
-    def test_blocked_result_refuses_whatever_range_it_looked_at(self, pipeline):
-        # 좁은 범위의 리뷰라도 차단으로 끝났으면 그 커밋에는 고칠 것이 남아 있다. 범위가 다르다는 이유보다 이것이 먼저다.
-        wt, middle, head = self._two_commit_phase(pipeline)
-        rp.review.archive_result(_kept_review(middle, head, "low", 5, blocking=2), head)
-        error = rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline))
-        assert error and "차단 지적 2건" in error
 
     @staticmethod
     def _is_untouched(root, *paths):
@@ -1171,7 +1126,16 @@ class TestMergePhase:
         (wt / "src" / "late.txt").write_text("unreviewed\n")
         _git(wt, "add", "-A")
         _git(wt, "commit", "-q", "-m", "feat(a): slipped in after the check")
-        monkeypatch.setattr(rp, "reviewed_tip", lambda root, name, target: checked)
+        late = _git(wt, "rev-parse", "HEAD").strip()
+        _git(wt, "reset", "-q", "--hard", checked)
+        real = rp.review.passing_review
+
+        def check_then_let_the_branch_move(base, head):
+            result = real(base, head)
+            _git(pipeline, "update-ref", "refs/heads/feat-a", late)   # 확인한 뒤에 브랜치에 커밋이 더 붙었다
+            return result
+
+        monkeypatch.setattr(rp.review, "passing_review", check_then_let_the_branch_move)
         assert rp.merge_phase(pipeline, "a", wt, rp.current_branch(pipeline)) is None
         assert (pipeline / "src" / "a.txt").exists() and not (pipeline / "src" / "late.txt").exists()
         assert _git(pipeline, "rev-parse", "HEAD^2").strip() == checked

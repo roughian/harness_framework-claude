@@ -191,46 +191,10 @@ def _git_out(root: Path, *args) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-def reviewed_tip(root: Path, name: str, target: str) -> str:
-    """리뷰 게이트를 통과한 feat-<name>의 끝 커밋. 통과 기록이 없으면 빈 문자열.
-    execute.py의 리뷰 게이트는 차단 지적 없이 끝나면 그 커밋을 작업 폴더 밖(.git/harness-review/passed)에 남긴다.
-    worktree 안의 index.json은 그 phase의 worker가 고칠 수 있는 파일이라 합치는 근거로 쓰지 않는다.
-    통과 뒤에 커밋이 더 붙은 브랜치도 통과로 보지 않는다."""
-    head = _git_out(root, "rev-parse", "--verify", "-q", f"feat-{name}^{{commit}}")
-    base = _git_out(root, "merge-base", target, head) if head else ""
-    return head if base and review.is_passed(base, head) else ""
-
-
-def tip_review(head: str) -> dict:
-    """그 커밋의 리뷰 결과 보관본(.git/harness-review/results). 없으면 빈 dict.
-    같은 커밋을 다시 리뷰하면 덮어쓰므로 그 커밋의 가장 최근 결과다."""
-    return review.load_result(head) or {}
-
-
 def risk_of(result: dict) -> tuple:
     """(위험도 등급, 점수). 리뷰 결과에 없으면 ("", None)."""
     risk = result.get("risk") or {}
     return risk.get("level") or "", risk.get("score")
-
-
-def reviewed_from(root: Path, result: dict, head: str) -> str:
-    """보관된 리뷰 결과가 본 범위의 시작 커밋. 알 수 없으면 빈 문자열.
-    결과에 남은 값(range_start)을 쓴다. 그것을 남기기 전의 결과는 기준 커밋(base_commit, 없으면 커밋 해시인 base)이
-    head의 조상일 때만 그 커밋부터 봤다고 본다. 조상이 아닌 기준으로 작업 트리를 본 리뷰는 둘이 갈라진 곳부터가 아니라
-    기준의 내용과 견준 차이를 본 것이라(같은 변경이 양쪽에 있으면 빈 diff다) 어디서부터 봤는지 말할 수 없다.
-    브랜치 이름으로 남은 base도 그 뒤에 움직였을 수 있어 쓰지 않는다."""
-    start = result.get("range_start")
-    if isinstance(start, str) and review.FULL_SHA.fullmatch(start):
-        return start
-    base = result.get("base_commit") or result.get("base")
-    if not isinstance(base, str) or not review.FULL_SHA.fullmatch(base):
-        return ""
-    return base if _is_ancestor(root, base, head) else ""
-
-
-def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
-    r = subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, descendant], cwd=root, capture_output=True)
-    return r.returncode == 0
 
 
 def configured_fixed_paths(root: Path, start: str) -> Optional[list]:
@@ -350,54 +314,37 @@ def merge_phase(root: Path, name: str, worktree: Path, target: str,
     그 범위가 고정 AC(step의 ac_files와 fixed_paths: 설정의 fixed_ac_paths)를 바꾸지 않았고,
     위험도가 max_risk 이하일 때만 합친다.
     못 합칠 때는 이 폴더에 있던 것(커밋하지 않은 변경, 사람이 하던 merge)을 건드리지 않는다."""
-    head = reviewed_tip(root, name, target)
-    if not head:
-        return (f"리뷰를 통과한 기록이 없다(리뷰 없이 돌았거나, 차단 지적이 남았거나, 통과 뒤에 커밋이 더 붙었거나, "
-                "커밋되지 않은 변경을 본 리뷰에서 이어진 리뷰다 — 이때는 run.log에 안내가 있다). "
-                f"{worktree}/phases/{name}/review.json을 확인하고 사람이 정한다")
+    head = _git_out(root, "rev-parse", "--verify", "-q", f"feat-{name}^{{commit}}")
     # 합치려는 범위는 start..head다.
-    start = _git_out(root, "merge-base", target, head)
-    if not start:
+    start = _git_out(root, "merge-base", target, head) if head else ""
+    if head and not start:
         return f"feat-{name}가 {target}에서 갈라진 커밋을 찾지 못했다. 저장소 상태를 확인한 뒤 다시 실행한다"
-    # 통과 기록은 한 번 남으면 그대로인데, 보관된 결과는 같은 커밋을 다시 리뷰할 때마다 바뀐다. 통과는 기록에서,
-    # 위험도는 결과에서 따로 읽으면 차단으로 끝난 최신 리뷰에서 위험도만 가져와 합치게 된다.
-    # 그래서 그 커밋의 결과 하나에서 차단 건수와 위험도를 함께 본다(결과가 없으면 아래에서 위험도를 알 수 없어 사람에게 간다).
-    result = tip_review(head)
-    if result:
-        kept = review.RESULTS_DIR / (head + ".json")
-        left = result.get("blocking")
-        if left != 0:
-            count = f"{left}건" if left else "건수를 알 수 없음"
-            return (f"그 커밋의 최신 리뷰 결과가 통과가 아니다(차단 지적 {count}). 통과 기록은 그 전 리뷰가 남긴 것이다. "
-                    f"{kept}을 확인하고 사람이 정한다")
-        # 보관본은 그 커밋의 가장 최근 리뷰 하나뿐이고 어느 범위를 봤는지는 리뷰마다 다르다. 같은 커밋을 더 좁은 범위로
-        # 다시 리뷰하면 그 결과가 phase 전체를 본 결과를 덮는데, 통과 기록은 전체 것이 그대로 남는다. 범위를 보지 않고
-        # 읽으면 뒤쪽 커밋만 본 "차단 0건, 위험도 low"로 전체 리뷰가 critical이던 phase를 합치게 된다.
-        # (차단으로 끝난 결과는 어느 범위를 봤든 고칠 것이 남았다는 뜻이라 위에서 먼저 걸렀다.)
-        seen_from = reviewed_from(root, result, head)
-        if not seen_from:
-            return (f"그 커밋의 리뷰 결과가 어느 범위를 본 것인지 알 수 없다(기준 커밋이 남아 있지 않거나 이 저장소에 없다). "
-                    f"합치려는 범위({start[:7]}..{head[:7]})를 본 결과인지 {kept}을 확인하고 사람이 정한다")
-        if seen_from != start and not _is_ancestor(root, seen_from, start):
-            return (f"그 커밋의 리뷰 결과는 합치려는 범위와 다른 범위를 본 것이다(리뷰한 범위 {seen_from[:7]}..{head[:7]}, "
-                    f"합치려는 범위 {start[:7]}..{head[:7]}). 차단 건수와 위험도가 이 phase 전체의 것이 아니다. "
-                    f"{kept}을 확인하고 사람이 정한다")
-        if seen_from != start:
-            # 앞에서부터 본 리뷰는 두 끝을 견준 diff(seen_from..head)를 봤다. 그 사이(seen_from..start)에 바뀐 파일을
-            # 이 phase가 다시 고쳤다면, 리뷰어가 본 그 파일의 diff는 이 phase의 diff가 아니다(되돌린 변경은 서로 지워져
-            # 보이지 않는다). 그런 파일이 없을 때만 이 phase의 모든 변경이 리뷰어가 본 diff에 그대로 들어 있다.
-            # 겹치지 않는 앞쪽 변경은 더 본 것이라 위험도를 낮추지 않는다.
-            before = changed_between(root, seen_from, start, [])
-            during = changed_between(root, start, head, [])
-            if before is None or during is None:
-                return (f"그 커밋의 리뷰 결과({seen_from[:7]}..{head[:7]})가 합치려는 범위({start[:7]}..{head[:7]})의 "
-                        f"변경을 그대로 봤는지 확인하지 못했다(git diff 실패). {kept}을 확인하고 사람이 정한다")
-            overlap = [path for path in during if path in set(before)]
-            if overlap:
-                return (f"그 커밋의 리뷰 결과는 합치려는 범위보다 앞({seen_from[:7]})에서부터 본 것인데, 그 사이에 바뀐 파일을 "
-                        f"이 phase가 다시 고쳤다({', '.join(overlap)}). 리뷰어가 본 diff에서 그 파일의 변경은 이 phase의 "
-                        f"변경과 다르다(되돌린 변경은 보이지 않는다). 합치려는 범위({start[:7]}..{head[:7]})를 다시 "
-                        f"리뷰하거나 {kept}을 확인하고 사람이 정한다")
+    # 통과는 그 커밋의 보관된 결과 하나가 말한다(review.passing_review). 차단 건수·위험도·본 범위를 그 결과 하나에서 읽는다.
+    # worktree 안의 index.json은 그 phase의 worker가 고칠 수 있는 파일이라 합치는 근거로 쓰지 않는다.
+    result = review.passing_review(start, head) if head else None
+    if result is None:
+        return ("리뷰를 통과한 기록이 없다(리뷰 없이 돌았거나, 차단 지적이 남았거나, 통과 뒤에 커밋이 더 붙었거나, "
+                "리뷰가 합치려는 범위를 다 보지 않았거나, 커밋되지 않은 변경을 본 리뷰다 — 이때는 run.log에 안내가 있다). "
+                f"{worktree}/phases/{name}/review.json을 확인하고 사람이 정한다")
+    kept = review.RESULTS_DIR / (head + ".json")
+    # 리뷰는 seen_from..head를 봤다. passing_review가 seen_from이 start이거나 start의 조상임을 보장한다.
+    seen_from = result["range_start"]
+    if seen_from != start:
+        # 앞에서부터 본 리뷰는 두 끝을 견준 diff(seen_from..head)를 봤다. 그 사이(seen_from..start)에 바뀐 파일을
+        # 이 phase가 다시 고쳤다면, 리뷰어가 본 그 파일의 diff는 이 phase의 diff가 아니다(되돌린 변경은 서로 지워져
+        # 보이지 않는다). 그런 파일이 없을 때만 이 phase의 모든 변경이 리뷰어가 본 diff에 그대로 들어 있다.
+        # 겹치지 않는 앞쪽 변경은 더 본 것이라 위험도를 낮추지 않는다.
+        before = changed_between(root, seen_from, start, [])
+        during = changed_between(root, start, head, [])
+        if before is None or during is None:
+            return (f"그 커밋의 리뷰 결과({seen_from[:7]}..{head[:7]})가 합치려는 범위({start[:7]}..{head[:7]})의 "
+                    f"변경을 그대로 봤는지 확인하지 못했다(git diff 실패). {kept}을 확인하고 사람이 정한다")
+        overlap = [path for path in during if path in set(before)]
+        if overlap:
+            return (f"그 커밋의 리뷰 결과는 합치려는 범위보다 앞({seen_from[:7]})에서부터 본 것인데, 그 사이에 바뀐 파일을 "
+                    f"이 phase가 다시 고쳤다({', '.join(overlap)}). 리뷰어가 본 diff에서 그 파일의 변경은 이 phase의 "
+                    f"변경과 다르다(되돌린 변경은 보이지 않는다). 합치려는 범위({start[:7]}..{head[:7]})를 다시 "
+                    f"리뷰하거나 {kept}을 확인하고 사람이 정한다")
     # 고정 AC는 오케스트레이터가 먼저 써 두고 worker는 고치지 못하는 인수 테스트다. 이 phase의 커밋이 그것을 바꿨다면
     # (리뷰 수정 세션이 건너뛰기를 넣었다, 사람이 도중에 고쳤다) 통과한 AC는 처음 정한 그 AC가 아니다. 리뷰어는 읽기만
     # 하므로 놓칠 수 있고, 받아들일 변경인지는 여기서 가릴 수 없다. 누가 바꿨든 합치지 않고 사람에게 넘긴다.
@@ -701,7 +648,7 @@ def watch(root: Path, limit: int, poll_sec: float = WATCH_POLL_SEC,
                 print(f"merge 못 함: {name} (이유는 끝날 때 모아 알린다)")
             else:
                 # 방금 만든 merge 커밋의 둘째 부모가 합쳐진 그 커밋이다.
-                merged.append((name, *risk_of(tip_review(_git_out(root, "rev-parse", "HEAD^2")))))
+                merged.append((name, *risk_of(review.load_result(_git_out(root, "rev-parse", "HEAD^2")) or {})))
                 print(f"merge: {name} → {target}")
         if finished:
             # merge가 이 폴더의 index를 바꿨고, 그러는 동안 끝난 phase가 더 있을 수 있다. 상태를 다시 읽는다.

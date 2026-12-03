@@ -19,7 +19,6 @@ TAG_OBJECT = "e" * 40
 @pytest.fixture(autouse=True)
 def _env(monkeypatch, tmp_path):
     monkeypatch.delenv(gate.SKIP_ENV, raising=False)
-    monkeypatch.setattr(gate.review, "PASSED_FILE", tmp_path / "passed")
     monkeypatch.setattr(gate.review, "RESULTS_DIR", tmp_path / "results")
     monkeypatch.setattr(gate.review, "DEFAULT_OUT", tmp_path / "latest.json")
 
@@ -81,19 +80,33 @@ def test_amended_main_push_is_still_reviewed():
 
 def test_already_passed_range_is_not_reviewed_again():
     # execute.py 게이트나 이전 push가 통과시킨 범위는 다시 리뷰하지 않는다.
-    gate.review.record_passed(REMOTE, LOCAL)
+    gate.review.keep_result({"blocking": 0, "committed_only": True}, REMOTE, LOCAL)
     assert _push(f"refs/heads/x {LOCAL} refs/heads/x {REMOTE}\n") == (0, [])
 
 
 def test_passed_head_with_wider_push_range_is_reviewed():
-    # 같은 커밋이라도 통과 기록보다 넓은 범위(기록의 base가 원격에 없음)를 올리면 다시 리뷰한다.
-    gate.review.record_passed("d" * 40, LOCAL)
+    # 같은 커밋이라도 통과한 결과보다 넓은 범위(결과가 본 범위의 시작이 원격에 없음)를 올리면 다시 리뷰한다.
+    gate.review.keep_result({"blocking": 0, "committed_only": True}, "d" * 40, LOCAL)
     code, reviews = _push(f"refs/heads/x {LOCAL} refs/heads/x {REMOTE}\n", is_ancestor=False)
     assert code == 0 and len(reviews) == 1
 
 
+def test_narrower_review_of_the_same_commit_does_not_pass_the_wider_push_range(monkeypatch):
+    # 역사 A -> M -> H. H를 A부터 리뷰한 결과(커밋만 봤다는 표시가 없다)가 있고, 그 뒤 M부터 다시 리뷰해 통과했다.
+    # 보관된 결과는 H에 하나뿐이라 뒤의 것이 대신한다. A..H를 push하면 그 결과는 A부터 본 것이 아니므로 다시 리뷰한다.
+    a, m = "1" * 40, "2" * 40
+    ancestors = {LOCAL: {a, m}, m: {a}}
+    monkeypatch.setattr(gate.review, "is_ancestor",
+                        lambda ancestor, descendant: ancestor == descendant or ancestor in ancestors.get(descendant, ()))
+    gate.review.archive_result({"blocking": 0, "range_start": a}, LOCAL)
+    gate.review.keep_result({"blocking": 0, "committed_only": True}, m, LOCAL)
+    assert _push(f"refs/heads/x {LOCAL} refs/heads/x {m}\n") == (0, [])    # M..H는 통과한 범위다
+    code, reviews = _push(f"refs/heads/x {LOCAL} refs/heads/x {a}\n")
+    assert code == 0 and len(reviews) == 1
+
+
 def test_annotated_tag_is_resolved_to_its_commit():
-    gate.review.record_passed("c" * 40, LOCAL)
+    gate.review.keep_result({"blocking": 0, "committed_only": True}, "c" * 40, LOCAL)
     assert _push(f"refs/tags/v1 {TAG_OBJECT} refs/tags/v1 {ZERO}\n") == (0, [])
 
 
