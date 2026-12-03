@@ -195,35 +195,13 @@ def test_unanswered_repository_check_does_not_move_verification_elsewhere(projec
 
 
 # ---------------------------------------------------------------------------
-# Rust: Cargo.toml이 있으면 cargo fmt·clippy·test도 돌린다
+# Rust: 저장소 루트에 Cargo.toml이 있으면 cargo fmt·clippy·test도 돌린다
 # ---------------------------------------------------------------------------
 
 CARGO_CHECKS = ["fmt", "clippy", "test"]
 
 # cargo 대역: 부른 하위 명령과 폴더를 기록하고, CARGO_FAIL과 같은 하위 명령은 실패한다.
-# locate-project는 cargo의 규칙을 흉내 낸다: 자기 자신이나 위쪽에서 가장 가까운, [workspace]가 있는 manifest가 workspace의 맨 위다.
-# 없으면 자기 자신이다. `broken`이 든 manifest는 읽지 못한다.
 FAKE_CARGO = """#!/bin/sh
-if [ "$1" = "locate-project" ]; then
-  for arg in "$@"; do manifest="$arg"; done
-  if grep -q broken "$manifest"; then
-    echo "error: failed to parse manifest at $manifest" >&2
-    exit 101
-  fi
-  dir=$(cd "$(dirname "$manifest")" && pwd -P)
-  top=$(git -C "$dir" rev-parse --show-toplevel)
-  found="$dir/Cargo.toml"
-  while :; do
-    if [ -f "$dir/Cargo.toml" ] && grep -q "\\[workspace\\]" "$dir/Cargo.toml"; then
-      found="$dir/Cargo.toml"
-      break
-    fi
-    [ "$dir" = "$top" ] && break
-    dir=$(dirname "$dir")
-  done
-  echo "$found"
-  exit 0
-fi
 echo "$1" >> "$CARGO_LOG"
 pwd -P >> "$CARGO_LOG.cwd"
 if [ "$1" = "${CARGO_FAIL:-}" ]; then
@@ -233,11 +211,6 @@ if [ "$1" = "${CARGO_FAIL:-}" ]; then
 fi
 echo "ok cargo $1"
 """
-
-
-def _commit_all(repo):
-    for args in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "more"]):
-        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
 
 
 @pytest.fixture
@@ -284,12 +257,6 @@ def test_rust_only_repository_is_verified(project, cargo):
     assert set(ran_in) == {project.resolve()}
 
 
-def test_crate_not_committed_yet_is_verified(project, cargo):
-    # 이 세션이 방금 만든 crate. 추적 전이어도 검증한다.
-    _add(project, "crates/core/Cargo.toml")
-    assert _stop_rust(project)[3] == CARGO_CHECKS
-
-
 def test_cargo_failure_blocks_and_reaches_claude(project, cargo):
     _add(project, "Cargo.toml")
     code, err, _, cargo_ran, _ = _stop_rust(project, cargo_fail="clippy")
@@ -299,10 +266,10 @@ def test_cargo_failure_blocks_and_reaches_claude(project, cargo):
 
 
 def test_npm_and_cargo_both_run(project, cargo):
-    _add(project, "src-tauri/Cargo.toml")
+    _add(project, "Cargo.toml")
     code, _, npm_ran, cargo_ran, ran_in = _stop_rust(project)
     assert (code, npm_ran, cargo_ran) == (0, ALL_CHECKS, CARGO_CHECKS)
-    assert set(ran_in) == {(project / "src-tauri").resolve()}
+    assert set(ran_in) == {project.resolve()}
 
 
 def test_cargo_does_not_run_after_npm_failed(project, cargo):
@@ -311,63 +278,11 @@ def test_cargo_does_not_run_after_npm_failed(project, cargo):
     assert (code, npm_ran, cargo_ran) == (2, ["lint"], [])
 
 
-def test_workspace_members_are_checked_once_from_the_top_manifest(project, cargo):
-    _add(project, "crates/a/Cargo.toml", "crates/b/Cargo.toml")
-    (project / "Cargo.toml").write_text("[workspace]\nmembers = ['crates/*']\n")
-    _, _, _, cargo_ran, ran_in = _stop_rust(project)
-    assert cargo_ran == CARGO_CHECKS and set(ran_in) == {project.resolve()}
-
-
-def test_separate_crates_are_each_checked(project, cargo):
-    _add(project, "crates/a/Cargo.toml", "tools/my gen/Cargo.toml")
-    _, _, _, cargo_ran, ran_in = _stop_rust(project)
-    assert cargo_ran == CARGO_CHECKS * 2
-    assert set(ran_in) == {(project / "crates/a").resolve(), (project / "tools/my gen").resolve()}
-
-
-def test_crate_below_another_manifest_but_outside_its_workspace_is_checked(project, cargo):
-    # 폴더가 아래에 있다고 그 workspace의 구성원인 것은 아니다(예: 루트 workspace에서 뺀 src-tauri).
-    # 어느 workspace에 속하는지는 cargo에게 묻는다.
-    (project / "Cargo.toml").write_text("[workspace]\nmembers = ['crates/*']\nexclude = ['src-tauri']\n")
-    _add(project, "crates/a/Cargo.toml")
-    (project / "src-tauri").mkdir()
-    (project / "src-tauri/Cargo.toml").write_text("[package]\nname = 'app'\n[workspace]\n")
-    _, _, _, cargo_ran, ran_in = _stop_rust(project)
-    assert cargo_ran == CARGO_CHECKS * 2
-    assert set(ran_in) == {project.resolve(), (project / "src-tauri").resolve()}
-
-
-def test_nested_crate_without_a_workspace_above_is_checked(project, cargo):
-    _add(project, "Cargo.toml", "tools/gen/Cargo.toml")
-    _, _, _, _, ran_in = _stop_rust(project)
-    assert set(ran_in) == {project.resolve(), (project / "tools/gen").resolve()}
-
-
-def test_manifest_cargo_cannot_read_blocks(project, cargo):
-    _add(project, "crates/a/Cargo.toml")
-    (project / "crates/a/Cargo.toml").write_text("broken\n")
-    code, err, _, cargo_ran, _ = _stop_rust(project)
-    assert code == 2 and cargo_ran == [] and "failed to parse manifest" in err
-
-
-def test_generated_and_ignored_crates_are_left_out(project, cargo):
-    # .fast/는 fast-anything이 만드는 포팅 작업 폴더, target/은 cargo의 빌드 결과다.
-    (project / ".gitignore").write_text("target/\n")
-    _add(project, ".fast/ports/p1/Cargo.toml", "target/package/x/Cargo.toml")
-    assert _stop_rust(project)[2:4] == (ALL_CHECKS, [])
-
-
-def test_vendored_crates_are_not_checked(project, cargo):
-    # `cargo vendor`가 받아 둔 남의 crate. 폴더마다 .cargo-checksum.json이 있다. 우리 코드가 아니라 형식·린트 검사 대상이 아니다.
-    _add(project, "Cargo.toml", "vendor/serde/Cargo.toml", "vendor/serde/.cargo-checksum.json",
-         "crates/a/vendor/x/Cargo.toml", "crates/a/vendor/x/.cargo-checksum.json")
-    _, _, _, cargo_ran, ran_in = _stop_rust(project)
-    assert cargo_ran == CARGO_CHECKS and set(ran_in) == {project.resolve()}
-
-
-def test_only_vendored_crates_means_nothing_to_check(project, cargo):
-    _add(project, "vendor/serde/Cargo.toml", "vendor/serde/.cargo-checksum.json")
-    assert _stop_rust(project)[2:4] == (ALL_CHECKS, [])
+def test_crate_that_is_not_at_the_root_is_not_checked(project, cargo):
+    # 문서화된 한계: Rust 코드는 루트 workspace에 둔다(.claude/skills/harness/rust.md). 아래 폴더의 Cargo.toml은 찾지 않는다.
+    _add(project, "crates/core/Cargo.toml", "src-tauri/Cargo.toml")
+    code, _, npm_ran, cargo_ran, _ = _stop_rust(project)
+    assert (code, npm_ran, cargo_ran) == (0, ALL_CHECKS, [])
 
 
 def test_missing_cargo_blocks_instead_of_passing(project, tmp_path):

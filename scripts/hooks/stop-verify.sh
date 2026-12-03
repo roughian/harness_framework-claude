@@ -1,13 +1,13 @@
 #!/bin/bash
 # Stop Verify — Stop 훅, SubagentStop[implementer] 훅
-# 세션(또는 implementer 서브에이전트)이 끝나기 전에 린트·빌드·테스트를 돌린다(package.json이 있으면 npm, Cargo.toml이 있으면 cargo). 실패하면 exit 2 + stderr로 Claude에게 돌려줘 세션이 계속 고치게 한다.
+# 세션(또는 implementer 서브에이전트)이 끝나기 전에 린트·빌드·테스트를 돌린다(package.json이 있으면 npm, 저장소 루트에 Cargo.toml이 있으면 cargo). 실패하면 exit 2 + stderr로 Claude에게 돌려줘 세션이 계속 고치게 한다.
 # (exit 1은 막지도 전달하지도 않는다. stderr를 stdout으로 돌리면 Claude가 받을 내용이 없다.)
 #
 # 조용히 끝나는 경우(exit 0):
 #   - 통과했다.
 #   - HARNESS_ROLE=reviewer: review.py가 띄운 읽기 전용 리뷰어 세션이다. 고칠 수 없고 리뷰 결과만 내야 한다.
 #   - stop_hook_active: 이 세션은 이미 한 번 되돌려졌다. 같은 실패로 끝없이 붙잡지 않는다(남은 실패는 execute.py의 AC·리뷰 게이트가 본다).
-#   - package.json도 Cargo.toml도 없다: 검증할 것이 없다.
+#   - package.json도 루트의 Cargo.toml도 없다: 검증할 것이 없다. 아래 폴더의 crate는 찾지 않는다(Rust 코드는 루트 workspace에 둔다: .claude/skills/harness/rust.md).
 #   - 작업 트리가 지난번에 검증한 상태 그대로다: 질문에만 답한 세션이 멈출 때마다 전체 검증을 돌리지 않는다.
 
 INPUT=$(cat)
@@ -38,27 +38,7 @@ if [ -n "$SESSION_CWD" ] && [ -d "$SESSION_CWD" ] && [ -n "$ROOT" ]; then
 fi
 cd "$ROOT" 2>/dev/null || exit 0
 
-# cargo_manifests: 이 체크아웃의 Cargo.toml들(한 줄에 하나). .gitignore 대상(target/), .fast/(fast-anything의 포팅 작업 폴더),
-# vendor 받은 crate는 뺀다.
-# 아직 커밋하지 않은 crate도 넣는다(--others). git 저장소가 아니면 루트의 Cargo.toml만 본다.
-cargo_manifests() {
-  local manifest
-  {
-    git -c core.quotePath=false ls-files --cached --others --exclude-standard -- Cargo.toml '*/Cargo.toml' 2>/dev/null \
-      || { [ -f Cargo.toml ] && echo Cargo.toml; }
-  } | while IFS= read -r manifest; do
-    [ -f "$manifest" ] || continue
-    case "/$manifest" in
-      */.fast/*) continue ;;
-    esac
-    # `cargo vendor`가 받아 둔 남의 crate(폴더에 .cargo-checksum.json이 있다)는 우리 코드가 아니다.
-    [ -f "$(dirname "$manifest")/.cargo-checksum.json" ] && continue
-    printf '%s\n' "$manifest"
-  done
-}
-
-CARGO_MANIFESTS=$(cargo_manifests)
-if [ ! -f package.json ] && [ -z "$CARGO_MANIFESTS" ]; then
+if [ ! -f package.json ] && [ ! -f Cargo.toml ]; then
   exit 0
 fi
 
@@ -87,42 +67,25 @@ fi
 
 # run_checks: 앞의 검사가 실패하면 뒤의 것은 돌리지 않는다.
 run_checks() {
-  local manifest root roots="" dir
   if [ -f package.json ]; then
     npm run lint --if-present && npm run build --if-present && npm run test --if-present || return
   fi
-  [ -n "$CARGO_MANIFESTS" ] || return 0
+  [ -f Cargo.toml ] || return 0
   # Cargo.toml은 있는데 cargo가 없으면 검증하지 못한 것이다. 통과로 끝내지 않는다.
   if ! command -v cargo >/dev/null 2>&1; then
     echo "cargo가 없어 Rust 코드를 검증하지 못했습니다. Rust 도구를 설치한 뒤 다시 시도하세요(https://rustup.rs)."
     return 127
   fi
-  # 각 manifest가 속한 workspace의 맨 위 manifest를 cargo에게 묻고, 그 폴더마다 한 번씩 돌린다.
-  # 폴더 위치로 짐작하지 않는다. 다른 Cargo.toml 아래에 있어도 그 workspace의 구성원이 아닐 수 있다(exclude, 따로 둔 crate).
-  # 목록은 3번으로 읽는다. 표준 입력으로 주면 cargo가 돌린 프로그램이 나머지 줄을 읽어 버릴 수 있다.
-  while IFS= read -r manifest <&3; do
-    root=$(cargo locate-project --workspace --message-format plain --manifest-path "$manifest") || return
-    roots="$roots$(dirname "$root")
-"
-  done 3<<MANIFESTS
-$CARGO_MANIFESTS
-MANIFESTS
-  while IFS= read -r dir <&3; do
-    [ -n "$dir" ] || continue
-    ( cd "$dir" \
-      && cargo fmt --all -- --check \
-      && cargo clippy --workspace --all-targets -- -D warnings \
-      && cargo test --workspace ) || return
-  done 3<<DIRS
-$(printf '%s' "$roots" | sort -u)
-DIRS
+  cargo fmt --all -- --check \
+    && cargo clippy --workspace --all-targets -- -D warnings \
+    && cargo test --workspace
 }
 
 RAN=""
 if [ -f package.json ]; then
   RAN="npm run lint, build, test"
 fi
-if [ -n "$CARGO_MANIFESTS" ]; then
+if [ -f Cargo.toml ]; then
   RAN="${RAN:+$RAN, }cargo fmt, clippy, test"
 fi
 
