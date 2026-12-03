@@ -33,7 +33,8 @@ execute.py가 자동으로 처리하는 것:
   - 되돌리는 것은 그 세션이 바꾼 것뿐이다. 세션을 돌리기 전에 고정 AC 경로에 커밋되지 않은 변경이 있으면 세션을 돌리지 않고 멈춘다(사람이 고치던 것과 섞이면 가릴 수 없다).
   - 세션이 사용량 한도로 끊겨도 그 세션이 고정 AC에서 바꾼 것은 되돌린다(세션이 스스로 커밋한 것도). 세션 도중에 execute.py가 죽어 되돌리지 못했으면, 재실행이 세션을 시작한 커밋(`.git` 폴더의 `harness-fix-session-<phase>` 파일)과 견줘 고정 AC가 달라졌을 때 멈춘다.
   - 그래도 남으면 phase를 blocked로 두고 종료한다(exit 2). 재실행하면 전체를 다시 보지 않고 남은 지적만 검증한다. 재실행은 고정 AC부터 다시 본다(막힌 사이에 사람이 고친 것도 같은 기준을 지난다). 이때는 아무것도 되돌리지 않는다: 고정 AC 경로에 커밋되지 않은 변경이 있으면 그대로 둔 채 멈춰서 알린다.
-  - 통과한 커밋은 `.git/harness-review/passed`에 남아 pre-push가 다시 리뷰하지 않는다(worktree들이 함께 쓴다).
+  - 막힐 때 execute.py는 자기 기록 파일(phase의 `index.json`·`review.json`, `phases/index.json`)을 커밋해 둔다. 고친 것을 커밋하고 재실행하면 되고, 커밋되지 않은 변경이 남아 있으면 재실행은 리뷰를 돌리지 않고 멈춰서 알린다. 이유: 커밋되지 않은 변경을 본 리뷰는 통과로 남지 않아, 그대로 돌리면 리뷰 한 번이 버려지고 전체 리뷰를 다시 해야 한다.
+  - 통과한 커밋의 리뷰 결과는 `.git/harness-review/results/<커밋>.json`에 남아 pre-push와 `--watch`의 merge가 다시 리뷰하지 않는다(worktree들이 함께 쓴다). 커밋된 내용만 본 리뷰만 통과로 친다(G절 "통과 판정").
 - **진행 기록** — completed, blocked, error로 끝날 때마다 `docs/PROGRESS.md`에 결과를 append하고 커밋한다.
 - execute.py의 push는 pre-push 리뷰를 건너뛴다(`HARNESS_SKIP_GIT_REVIEW=1`). 위 리뷰 게이트가 같은 일을 하기 때문이다.
 
@@ -43,4 +44,4 @@ execute.py가 자동으로 처리하는 것:
 - **step blocked**: `blocked_reason`의 사유를 해결한 뒤, `status`를 `"pending"`으로 바꾸고 `blocked_reason`을 삭제한 뒤 재실행한다.
 - **리뷰 수정 뒤 고정 AC 때문에 blocked**: 수정이 틀렸으면 그 브랜치에서 고쳐 커밋하고 재실행한다. AC가 틀렸으면(지적이 AC 자체를 고치라는 것) 오케스트레이터가 AC를 고쳐 커밋한 뒤 재실행한다. worker나 수정 세션이 고친 AC는 받아들이지 않는다. 고정 AC를 바꾼 phase는 `--watch`가 합치지 않으니, 끝나면 바뀐 AC를 확인하고 직접 merge한다.
 - **끝까지 돌지 못한 수정 세션 뒤로 고정 AC가 달라져 blocked**: 사유에 적힌 파일을 `git diff`로 확인한다. 수정 세션이 바꾼 것이면 되돌려 커밋하고 재실행한다. 오케스트레이터가 고친 것이면 사유에 적힌 `harness-fix-session-<phase>` 파일을 지우고 재실행한다.
-- **리뷰 blocked** (task 레벨 `blocked_reason`이 `review:`로 시작): `review.json`의 P0/P1을 직접 고치거나, 고치지 않기로 정했으면 그 사유를 사람이 기록한 뒤 재실행한다. 재실행은 남은 지적만 검증한다.
+- **리뷰 blocked** (task 레벨 `blocked_reason`이 `review:`로 시작): `review.json`의 P0/P1을 직접 고쳐 커밋하거나, 고치지 않기로 정했으면 그 사유를 사람이 기록해 커밋한 뒤 재실행한다. 재실행은 남은 지적만 검증한다.

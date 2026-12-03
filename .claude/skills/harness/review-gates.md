@@ -5,14 +5,15 @@
 | 시점 | 장치 | 리뷰 범위 | 막는 조건 |
 |---|---|---|---|
 | phase 끝 | `scripts/execute.py` 리뷰 게이트 | 첫 리뷰 → 수정 → 검증 리뷰(수정분만), 최대 2번 | 차단 지적이 남음(REVIEW.md 차단 규칙) → blocked |
-| `git push` | `.githooks/pre-push` → `scripts/git_review_gate.py` | push 범위. 이미 통과한 범위(`.git/harness-review/passed`)는 건너뛰고, 직전 push에서 막혔으면 그 지적과 수정분만 검증한다. 검증 2회 뒤에도 남으면 리뷰를 멈추고 사람에게 넘긴다(다시 리뷰: `.review/latest.json` 삭제, 받아들이지 않음: 사람이 자기 터미널에서 `HARNESS_SKIP_GIT_REVIEW=1 git push`) | 차단 지적, 리뷰어 전원 실패, 새 브랜치의 기준(main·origin/main) 없음 |
+| `git push` | `.githooks/pre-push` → `scripts/git_review_gate.py` | push 범위. 이미 통과한 커밋(아래 "통과 판정")은 건너뛰고, 직전 push에서 막혔으면 그 지적과 수정분만 검증한다. 검증 2회 뒤에도 남으면 리뷰를 멈추고 사람에게 넘긴다(다시 리뷰: `.review/latest.json` 삭제, 받아들이지 않음: 사람이 자기 터미널에서 `HARNESS_SKIP_GIT_REVIEW=1 git push`) | 차단 지적, 리뷰어 전원 실패, 새 브랜치의 기준(main·origin/main) 없음 |
 | PR을 연 뒤 | `python3 scripts/pr_review.py --pr <번호>` (이 Mac에서) | 리뷰하지 않는다. push 때 남은 결과(`.git/harness-review/results/<커밋>.json`)를 붙인다 | 위험도 라벨·코멘트·상태 체크 `AI Review`. 차단 지적이나 critical의 RFC/ADR 링크 누락이면 failure |
 
 - 리뷰어는 리뷰 대상이 아니라 **기준 커밋(base)의 REVIEW.md**로 판정한다(`review.py`가 프롬프트에 붙인다). 변경이 자기를 판정하는 기준을 고칠 수 없게 하기 위해서다. REVIEW.md를 고친 변경은 merge된 뒤의 리뷰부터 새 기준이 적용된다.
 - 게이트 자체(REVIEW.md, `harness.config.json`, 리뷰·실행 스크립트, 훅, `.claude/`)를 고친 변경은 크기와 관계없이 교차 리뷰한다(`review.full_review_paths`).
-- 이 프로젝트의 게이트는 `/review`(= `scripts/review.py`)다. Claude Code 내장 `/code-review`는 REVIEW.md를 읽지 않고(CLAUDE.md만 따른다) 통과 기록도 남기지 않으므로, 추가로 한 번 더 보는 용도로만 쓴다.
+- **통과 판정**은 그 커밋의 리뷰 결과 한 건(`.git/harness-review/results/<커밋>.json`)으로 한다(`review.passing_review`). 차단 0건이고, 커밋된 내용만 본 리뷰이고, 그 리뷰가 본 범위가 판정하려는 범위를 덮어야 통과다. pre-push와 `--watch`의 merge가 같은 판정을 쓰고, 위험도도 그 결과에서 읽는다. rebase·amend로 커밋이 바뀌면 내용이 같아도 다시 리뷰한다. 이유: 같은 내용의 다른 커밋까지 통과로 치려고 둔 기록 파일·막힌 목록·잠금에서 구멍이 계속 나왔다. 리뷰 한 번(몇 분)이 그 장치를 지키는 비용보다 싸다.
+- 이 프로젝트의 게이트는 `/review`(= `scripts/review.py`)다. Claude Code 내장 `/code-review`는 REVIEW.md를 읽지 않고(CLAUDE.md만 따른다) 리뷰 결과도 남기지 않으므로, 추가로 한 번 더 보는 용도로만 쓴다.
 - 커밋에는 리뷰를 걸지 않는다. 커밋마다 리뷰하면 가장 느려지고, push 전 리뷰와 겹친다.
-- 로컬 게이트는 **실수로 리뷰를 건너뛰는 것**만 막는다(dangerous-cmd-guard가 AI 세션의 `--no-verify`와 `HARNESS_SKIP_GIT_REVIEW=`를 막는다). 의도적 우회는 막지 않는다. GitHub 상태 체크 `AI Review`는 표시용이다(merge를 막지 않는다).
+- 로컬 게이트는 **실수로 리뷰를 건너뛰는 것**만 막는다(dangerous-cmd-guard가 AI 세션의 `--no-verify`, `HARNESS_SKIP_GIT_REVIEW=`, `core.hooksPath` 바꾸기를 막는다). 의도적 우회는 막지 않는다. 훅과 게이트는 일찍 알리는 장치라, 드문 설정·철자까지 막으려고 코드를 보태지 않는다(CLAUDE.md `## 함정`). GitHub 상태 체크 `AI Review`는 표시용이다(merge를 막지 않는다).
 - 설치: 저장소를 받으면 `scripts/install_git_hooks.sh`를 한 번 실행한다(`core.hooksPath=.githooks`).
 - Claude가 push할 때는 `run_in_background`로 실행한다. pre-push 리뷰가 Bash timeout보다 길 수 있다.
 - 리뷰어(codex·claude)는 이 Mac의 로그인(OAuth)으로 돈다. API 키나 GitHub Actions가 필요 없다. PR 단계도 리뷰를 다시 돌리지 않는다(기록이 없는 커밋만 지금 리뷰).

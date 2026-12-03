@@ -23,11 +23,11 @@ Rust는 이득이 있는 곳에만 쓴다. 프로젝트 전체를 Rust로 만들
 
 ## 3. 경계
 
-- Rust 코드는 `crates/<이름>/`에 두고 저장소 루트의 `Cargo.toml` workspace에 넣는다(Tauri처럼 도구가 자리를 정하는 경우는 그 자리). 이유: 종료 검증 훅이 workspace마다 `cargo`를 한 번씩 돌린다. workspace 밖에 따로 둔 crate가 늘면 그만큼 검증이 길어진다.
-- 프로젝트가 종료 검증 훅(`scripts/hooks/stop-verify.sh`)을 자기 것으로 바꿔 쓰고 있으면 그 훅은 `cargo`를 돌리지 않을 수 있다. 첫 crate를 만들기 전에 훅을 읽어 확인하고, 없으면 `cargo` 검사를 테스트와 함께 먼저 넣는다. 이유: 검증된다고 믿고 쓴 Rust 코드가 검사 없이 끝난다.
+- Rust 코드는 `crates/<이름>/`에 두고 저장소 루트의 `Cargo.toml` workspace에 넣는다. Tauri의 `src-tauri`처럼 도구가 자리를 정하는 crate도 루트 workspace의 `members`에 넣는다. 이유: 종료 검증 훅은 루트의 `Cargo.toml` 하나만 보고 거기서 `cargo`를 한 번 돌린다. 루트 workspace 밖의 crate는 검증되지 않는다.
+- 첫 crate를 만들 때 종료 검증 훅(`scripts/hooks/stop-verify.sh`)이 실제로 `cargo fmt`·`clippy`·`test`를 돌리는지 한 번 확인한다(일부러 실패하는 테스트를 넣고 세션이 붙잡히는지 본다). 프로젝트가 그 훅을 자기 것으로 바꿔 쓰고 있으면 `cargo` 검사를 테스트와 함께 먼저 넣는다. 이유: 프레임워크의 cargo 경로는 실제 cargo가 없는 기기에서 가짜 명령으로만 시험했다(2026-12-03). 검증된다고 믿고 쓴 Rust 코드가 검사 없이 끝날 수 있다.
 - 다른 언어와는 단순한 값(숫자, 문자열, 목록, 맵)만 주고받는다. 이 인터페이스는 병렬 작업 전에 `docs/ARCHITECTURE.md`의 공유 컨벤션에 확정한다.
 - `unsafe`는 쓰지 않는다. 꼭 필요하면 가장 작은 범위에 `// SAFETY:` 주석과 함께 쓴다.
-- 테스트 먼저. crate의 `tests/<이름>.rs`를 먼저 쓰거나, 구현 파일에 `#[cfg(test)]` 모듈을 구현과 함께 쓴다. `tdd-guard` 훅이 둘 다 없는 `.rs` 편집을 막는다.
+- 테스트 먼저. crate의 `tests/<이름>.rs`를 먼저 쓰거나, 구현 파일에 `#[cfg(test)]` 모듈을 구현과 함께 쓴다. `tdd-guard` 훅이 둘 다 없는 `.rs` 편집을 막는다. 훅은 일찍 알리는 장치라 그 파일이 있는지만 본다. cargo가 그 테스트를 실제로 돌리는지(`autotests`, `[[test]]`, `test = false`)는 `cargo test`와 리뷰가 본다.
 - step의 AC에는 `cargo test`와 함께, 다른 언어 쪽에서 그 crate를 실제로 불러 보는 검사를 넣는다. 이유: Rust 테스트만 통과하고 연결이 깨진 채로 끝날 수 있다.
 
 ## 4. 기록
